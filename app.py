@@ -376,6 +376,10 @@ def init_db():
         pass
 
     # ── 매장현황 자유 입력 (직원현황/매장현황/지역상품권) — 현우가 직접 관리 (수정사항3) ──
+    conn.execute("""CREATE TABLE IF NOT EXISTS visit_store_alias (
+        store_name TEXT PRIMARY KEY,
+        sales_name TEXT NOT NULL DEFAULT ''
+    )""")
     conn.execute("""CREATE TABLE IF NOT EXISTS store_profile (
         store_name TEXT PRIMARY KEY,
         staff_status TEXT DEFAULT '',
@@ -9303,21 +9307,35 @@ _NEW_FMT_HIST_SUFFIX = '_이력'
 
 def _detect_new_format_groups(wb):
     """워크북 안에서 '매장명_정보'(또는 '_기본정보') + '매장명_이력' 시트 쌍을 매장별로 찾는다.
-    반환: {매장 베이스명: {'info': ws, 'hist': ws}}"""
+    반환: {매장 베이스명: {'info': ws, 'hist': ws}}
+    수정: 시트 이름 끝 공백, 두 시트의 매장명 표기 차이('링크맘 원주' / '링크맘 원주점' / 공백·괄호 차이)가 있어도
+    같은 매장으로 짝지어, 이름이 조금 달라 통째로 반영이 안 되던 문제를 막는다."""
     hist_sheets = {}
     info_sheets = {}
     for name in wb.sheetnames:
-        if name.endswith(_NEW_FMT_HIST_SUFFIX):
-            hist_sheets[name[:-len(_NEW_FMT_HIST_SUFFIX)]] = wb[name]
+        nm = name.strip()
+        if nm.endswith(_NEW_FMT_HIST_SUFFIX):
+            hist_sheets[nm[:-len(_NEW_FMT_HIST_SUFFIX)].strip()] = wb[name]
         else:
             for suf in _NEW_FMT_INFO_SUFFIXES:
-                if name.endswith(suf):
-                    info_sheets[name[:-len(suf)]] = wb[name]
+                if nm.endswith(suf):
+                    info_sheets[nm[:-len(suf)].strip()] = wb[name]
                     break
     groups = {}
+    used_hist = set()
     for base, info_ws in info_sheets.items():
         if base in hist_sheets:
             groups[base] = {'info': info_ws, 'hist': hist_sheets[base]}
+            used_hist.add(base)
+    # 표기가 다른 짝: 정규화한 키가 같으면 같은 매장으로 본다
+    rest_hist = {_store_match_key(h): h for h in hist_sheets if h not in used_hist}
+    for base, info_ws in info_sheets.items():
+        if base in groups:
+            continue
+        h = rest_hist.get(_store_match_key(base))
+        if h is not None:
+            groups[base] = {'info': info_ws, 'hist': hist_sheets[h]}
+            used_hist.add(h); rest_hist.pop(_store_match_key(base), None)
     return groups
 
 
@@ -10233,6 +10251,78 @@ def _visit_report_sort_product_names(brand, names):
     return sorted(names, key=keyfn)
 
 
+def _store_match_key(name):
+    """방문 보고서 매장명 ↔ 판매처/판매실적 매장명 비교용 키 — 공백·괄호·'점'·법인표기 차이를 무시한다."""
+    return _gift_normalize_store_key(name)
+
+
+def _resolve_sales_store_name(conn, store_name):
+    """방문 보고서의 매장명(예: '링크맘 원주')을 판매실적(sales_data.real_seller)에 실제로 쓰이는 이름으로 바꾼다.
+    표기가 조금만 달라도(예: '링크맘 원주점', '링크맘원주', '원주 링크맘') 매출이 0원으로 나오던 문제 방지.
+    순서: ① 완전 일치 ② 수동 연결(visit_store_alias) ③ 화면표시명/통합명 대응 ④ 정규화 키 일치(여러 개면 매출 큰 쪽).
+    못 찾으면 원래 이름을 그대로 돌려준다."""
+    if not store_name:
+        return store_name
+    try:
+        names = [(r[0], r[1] or 0) for r in conn.execute(
+            "SELECT real_seller, SUM(total) FROM sales_data WHERE real_seller!='' GROUP BY real_seller").fetchall()]
+    except Exception:
+        return store_name
+    by_name = dict(names)
+    if store_name in by_name:
+        return store_name
+    try:
+        row = conn.execute("SELECT sales_name FROM visit_store_alias WHERE store_name=?", (store_name,)).fetchone()
+        if row and row[0] in by_name:
+            return row[0]
+    except Exception:
+        pass
+    cands = [n for n, _ in names if display_seller(n) == store_name or display_seller(store_name) == n
+             or SELLER_ALIAS.get(store_name) == n or SELLER_ALIAS.get(n) == store_name]
+    if not cands:
+        key = _store_match_key(store_name)
+        if key:
+            cands = [n for n, _ in names if _store_match_key(n) == key]
+    if not cands:
+        # 마지막 수단: 같은 체인(브랜드 프리픽스가 같음)이면서 지역명이 거의 같은 매장 (오타·한 글자 차이)
+        import difflib
+        key = _store_match_key(store_name)
+        if key:
+            brand_k, _, region_k = key.partition('::') if '::' in key else ('', '', key)
+            scored = []
+            for n, _t in names:
+                k2 = _store_match_key(n)
+                b2, _, r2 = k2.partition('::') if '::' in k2 else ('', '', k2)
+                if b2 != brand_k or not region_k or not r2:
+                    continue
+                ratio = difflib.SequenceMatcher(None, region_k, r2).ratio()
+                if ratio >= 0.8:
+                    scored.append((ratio, n))
+            scored.sort(reverse=True)
+            if scored and (len(scored) == 1 or scored[0][0] - scored[1][0] >= 0.1):
+                return scored[0][1]
+        return store_name
+    return max(cands, key=lambda n: by_name.get(n) or 0)
+
+
+def _find_branch_row(conn, store_name):
+    """판매처관리(branches)에서 매장을 찾는다 — 완전 일치 우선, 없으면 표기 차이를 무시하고 찾는다."""
+    row = conn.execute("SELECT * FROM branches WHERE name=?", (store_name,)).fetchone()
+    if row:
+        return row
+    sales_name = _resolve_sales_store_name(conn, store_name)
+    if sales_name != store_name:
+        row = conn.execute("SELECT * FROM branches WHERE name=?", (sales_name,)).fetchone()
+        if row:
+            return row
+    key = _store_match_key(store_name)
+    if key:
+        for r in conn.execute("SELECT * FROM branches").fetchall():
+            if _store_match_key(r['name']) == key:
+                return r
+    return None
+
+
 def _build_store_card_data(store_name, year=None, author_name=''):
     """매장정보 카드에 필요한 모든 값을 판매처관리(branches)+판매실적(sales_data)+store_visit_log+
     store_profile에서 실시간으로 계산해 한 번에 반환한다. 엑셀 다운로드와 화면 상세보기 양쪽에서 공용으로 쓴다."""
@@ -10240,26 +10330,28 @@ def _build_store_card_data(store_name, year=None, author_name=''):
     cur_month = datetime.now().month if year == datetime.now().year else 12
     conn = get_db()
 
-    branch = conn.execute(
-        "SELECT * FROM branches WHERE name=?", (store_name,)).fetchone()
+    branch = _find_branch_row(conn, store_name)
     branch = dict(branch) if branch else {}
+    # 판매실적은 방문 보고서 매장명과 표기가 다를 수 있어(예: '링크맘 원주' ↔ '링크맘 원주점'),
+    # 실제 판매실적에 쓰인 이름으로 바꿔서 조회한다.
+    sales_name = _resolve_sales_store_name(conn, store_name)
 
     # ── 매장 순위 (해당 연도 누적매출 기준, 전체 거래처 대비) ──
     rank_rows = conn.execute("""SELECT real_seller, SUM(total) t FROM sales_data
         WHERE sale_date LIKE ? AND real_seller!='' GROUP BY real_seller ORDER BY t DESC""",
         (f'{year}%',)).fetchall()
     total_store_count = len(rank_rows)
-    rank = next((i+1 for i, r in enumerate(rank_rows) if r[0] == store_name), 0)
-    year_total = next((r[1] for r in rank_rows if r[0] == store_name), 0) or 0
+    rank = next((i+1 for i, r in enumerate(rank_rows) if r[0] == sales_name), 0)
+    year_total = next((r[1] for r in rank_rows if r[0] == sales_name), 0) or 0
 
     # ── 활성 개월 수 (해당 연도에 매출이 찍힌 달의 수) → 월평균 매출 ──
     active_months = conn.execute("""SELECT COUNT(DISTINCT substr(sale_date,1,7)) FROM sales_data
-        WHERE real_seller=? AND sale_date LIKE ?""", (store_name, f'{year}%')).fetchone()[0] or 0
+        WHERE real_seller=? AND sale_date LIKE ?""", (sales_name, f'{year}%')).fetchone()[0] or 0
     monthly_avg = (year_total / active_months) if active_months else 0
 
     # ── 해당 매장의 올해 판매 전체 행 (브랜드 비율/베스트제품/월별추이에 공용으로 사용) ──
     sale_rows = [dict(r) for r in conn.execute("""SELECT sale_date, item_name, item_group, quantity, total
-        FROM sales_data WHERE real_seller=? AND sale_date LIKE ?""", (store_name, f'{year}%')).fetchall()]
+        FROM sales_data WHERE real_seller=? AND sale_date LIKE ?""", (sales_name, f'{year}%')).fetchall()]
 
     # 브랜드별 매출 비율
     brand_map = {}
@@ -10387,7 +10479,7 @@ def _build_store_card_data(store_name, year=None, author_name=''):
     def _period_total(y, m_from, m_to):
         row = conn.execute("""SELECT SUM(total), COUNT(*) FROM sales_data
             WHERE real_seller=? AND sale_date>=? AND sale_date<?""",
-            (store_name, f'{y}-{m_from:02d}-01', f'{y}-{m_to+1:02d}-01' if m_to < 12 else f'{y+1}-01-01')).fetchone()
+            (sales_name, f'{y}-{m_from:02d}-01', f'{y}-{m_to+1:02d}-01' if m_to < 12 else f'{y+1}-01-01')).fetchone()
         return row[0] or 0, row[1] or 0
     this_year_ytd, this_year_cnt = _period_total(year, 1, cur_month)
     last_year_ytd, last_year_cnt = _period_total(year-1, 1, cur_month)
@@ -10396,7 +10488,7 @@ def _build_store_card_data(store_name, year=None, author_name=''):
 
     # 자사입점브랜드 — 이 매장이 실제로 판매한 적 있는 브랜드별 제품 목록 (전체 기간 기준)
     all_sale_rows = conn.execute("""SELECT DISTINCT item_name, item_group FROM sales_data
-        WHERE real_seller=?""", (store_name,)).fetchall()
+        WHERE real_seller=?""", (sales_name,)).fetchall()
     carried_brands = {}
     for item_name, item_group in all_sale_rows:
         b = remap_group(item_group or '', item_name or '') or '(미분류)'
@@ -10592,6 +10684,7 @@ def api_visit_report_upload():
                 continue
             if not parsed:
                 skipped += 1
+                errors.append(f"{fname}/{sh_name}: 양식을 인식하지 못해 건너뛰었습니다 (시트 이름이 '매장명_정보' / '매장명_이력' 형식인지 확인해주세요)")
                 continue
             try:
                 raw_xlsx_b64 = _extract_single_sheet_xlsx_b64(ws, raw_bytes=raw_file_bytes, debug_errors=errors)
@@ -10935,6 +11028,40 @@ def api_visit_report_cleanup_format():
     removed = _dedupe_visit_log(conn, store_name or None)
     conn.commit(); conn.close()
     return jsonify({'ok': True, 'checked': len(rows), 'updated': updated, 'removed': removed})
+
+
+@app.route("/api/visit-report/unmatched-stores")
+@login_required
+def api_visit_report_unmatched_stores():
+    """방문 기록은 있는데 판매실적과 연결되지 않는 매장 목록 + 비슷한 판매처 후보 — 데이터가 반영 안 되는 매장 점검용."""
+    import difflib
+    conn = get_db()
+    sellers = [r[0] for r in conn.execute("SELECT DISTINCT real_seller FROM sales_data WHERE real_seller!=''").fetchall()]
+    out = []
+    for r in conn.execute("SELECT DISTINCT store_name FROM store_visit_log WHERE store_name!=''").fetchall():
+        nm = r[0]
+        resolved = _resolve_sales_store_name(conn, nm)
+        if resolved in sellers:
+            continue
+        sugg = sorted(sellers, key=lambda x: -difflib.SequenceMatcher(None, _store_match_key(nm), _store_match_key(x)).ratio())[:5]
+        out.append({'store_name': nm, 'suggestions': sugg})
+    conn.close()
+    return jsonify({'ok': True, 'stores': out})
+
+
+@app.route("/api/visit-report/store-alias", methods=["POST"])
+@login_required
+def api_visit_report_store_alias():
+    """방문 보고서 매장명 ↔ 판매실적 매장명을 수동으로 연결한다. body: {store_name, sales_name}."""
+    d = request.json or {}
+    nm = (d.get('store_name') or '').strip(); sn = (d.get('sales_name') or '').strip()
+    if not nm or not sn:
+        return jsonify({'ok': False, 'msg': '매장명과 판매처명이 필요합니다'}), 400
+    conn = get_db()
+    conn.execute("""INSERT INTO visit_store_alias (store_name, sales_name) VALUES (?,?)
+                    ON CONFLICT(store_name) DO UPDATE SET sales_name=excluded.sales_name""", (nm, sn))
+    conn.commit(); conn.close()
+    return jsonify({'ok': True})
 
 
 @app.route("/api/visit-report/store-card")
