@@ -4473,7 +4473,7 @@ def _compute_promo_combo_bonus(rows, events):
     return combo_totals, combo_detail
 
 
-def _compute_promo_margins(rows, date_from='', date_to=''):
+def _compute_promo_margins(rows, date_from='', date_to='', keyword=''):
     """매출 행별로 '실제로 얼마에 공급됐는지'를 정상 공급가격과 직접 비교해서 추가마진을 계산한다.
     행사에 등록된 공급율(%)이나 행사 기준가는 참고용일 뿐, 계산 자체는 오직
     '수량 × (정상 공급가 − 실제 공급단가)' 하나로만 한다 — 이렇게 해야 행사 조건 그대로든,
@@ -4485,7 +4485,23 @@ def _compute_promo_margins(rows, date_from='', date_to=''):
     키워드로 걸러진 건들이라 이게 가장 정확함), 비고에 이름이 없으면 행사 기간으로 보조 판단한다.
     반환: (매장별 합계 dict, 매장×브랜드×제품 상세 리스트, 사용된 이벤트 목록)"""
     events = _find_promo_events(date_from, date_to)
-    event_ids = [e['id'] for e in events]
+    # 수정: '블프'처럼 직접 입력한 키워드가 등록된 어떤 행사(이름·비고 표기)와도 맞지 않는데,
+    # 같은 기간에 다른 행사(예: 토론감사제)가 겹쳐 있다는 이유만으로 그 행사의 공급가로 마진을 계산하던 문제.
+    # → 키워드와 관련된 등록 행사가 없으면 '(행사 미등록)'으로 따로 잡고 다른 행사를 끌어오지 않는다.
+    kw_norm = re.sub(r'\s+', '', (keyword or ''))
+    if kw_norm:
+        related = []
+        for e in _find_promo_events():
+            names = [e.get('name') or ''] + _promo_event_tags(e)
+            if any(kw_norm in re.sub(r'\s+', '', n) or (len(re.sub(r'\s+', '', n)) >= 3 and re.sub(r'\s+', '', n) in kw_norm) for n in names if n):
+                related.append(e)
+        if related:
+            rel_ids = {e['id'] for e in related}
+            events = [e for e in events if e['id'] in rel_ids] or related
+        else:
+            events = [{'id': -1, 'name': f"{keyword} (행사 미등록)", 'date_start': '0000-01-01', 'date_end': '9999-12-31',
+                       'note': '', 'note_tags': '', 'exclude_keywords': '', 'exclude_items': '', 'terms_note': ''}]
+    event_ids = [e['id'] for e in events if e['id'] > 0]
     rate_map, by_brand_keys = _load_event_rate_map(event_ids)
 
     detail = {}   # (store, event_id, brand, product_key) -> {..}
@@ -5533,7 +5549,7 @@ def api_sales_event_search():
 
     # 매장별 추가마진 — 매출 건별로 그 날짜를 포함하는 행사·브랜드·제품의 공급율을 찾아서 역산.
     # 매장별 실적표에 바로 붙일 수 있도록 store_breakdown 각 행에 extra_margin을 함께 넣어준다.
-    store_totals, margin_breakdown, matched_events = _compute_promo_margins(rows, date_from, date_to)
+    store_totals, margin_breakdown, matched_events = _compute_promo_margins(rows, date_from, date_to, keyword)
     for s in store_breakdown:
         s['extra_margin'] = store_totals.get(s['store'], 0)
     total_extra_margin = sum(store_totals.values())
@@ -5654,7 +5670,7 @@ def export_xlsx_event_report():
 
     last_col_main = 5  # B~E
     # 매장별 매출을 넣은 뒤에 계산 — 매장 추가 마진(행사 공급율 할인분)을 매장별 실적표에 바로 붙인다
-    _store_margin_totals, _margin_detail, _matched_events = _compute_promo_margins(rows, date_from, date_to)
+    _store_margin_totals, _margin_detail, _matched_events = _compute_promo_margins(rows, date_from, date_to, keyword)
     for s in store_rows:
         s['extra_margin'] = _store_margin_totals.get(s['store'], 0)
 
