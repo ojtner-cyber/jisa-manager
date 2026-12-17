@@ -308,19 +308,14 @@ def write_sales_sheet(ws, data, names, helpers):
     _put(ws, 7, 15, 7, 15, '=SUM(C7:N7)', font=_font(10, True), border=BD_THIN, align=_al('right'), fmt=NUM_FMT)
     _put(ws, 7, 16, 7, 16, '=IFERROR(O7/COUNTIF(C7:N7,">0"),0)', font=_font(10, True), border=BD_THIN,
          align=_al('right'), fmt=NUM_FMT)
-    _put(ws, 8, 2, 8, 2, '누계', font=_font(10, True), border=BD_THIN, align=_al('center'))
-    for i in range(12):
-        col = L(3 + i)
-        _put(ws, 8, 3 + i, 8, 3 + i, f'=IF({i + 1}>{last_active},"",SUM($C$7:{col}7))', border=BD_THIN,
-             align=_al('right'), fmt=NUM_FMT)
-    _put(ws, 8, 15, 8, 16, None, border=BD_THIN)
-    _put(ws, 9, 2, 9, 2, '전월 대비', font=_font(10, True), border=BD_THIN, align=_al('center'))
-    _put(ws, 9, 3, 9, 3, None, border=BD_THIN)
+    _put(ws, 8, 2, 8, 2, '전월 대비', font=_font(10, True), border=BD_THIN, align=_al('center'))
+    _put(ws, 8, 3, 8, 3, None, border=BD_THIN)
     for i in range(1, 12):
         cur_c, prev_c = L(3 + i), L(2 + i)
-        _put(ws, 9, 3 + i, 9, 3 + i, f'=IF(OR({prev_c}7=0,{cur_c}7=0),"",{cur_c}7/{prev_c}7-1)', border=BD_THIN,
+        _put(ws, 8, 3 + i, 8, 3 + i, f'=IF(OR({prev_c}7=0,{cur_c}7=0),"",{cur_c}7/{prev_c}7-1)', border=BD_THIN,
              align=_al('right'), fmt='[Blue]▲0.0%;[Red]▼0.0%;0.0%')
-    _put(ws, 9, 15, 9, 16, None, border=BD_THIN)
+    _put(ws, 8, 15, 8, 16, None, border=BD_THIN)
+    ws.row_dimensions[9].height = 8
 
     # 브랜드별 매출 비율 + TOP5
     _section(ws, 11, 2, 8, '브랜드별 매출 비율')

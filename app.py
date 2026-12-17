@@ -9952,6 +9952,34 @@ def _rebalance_visit_pair(our, comp):
     return _merge_visit_entries(keep, our_f), _merge_visit_entries(comp_e + moved, comp_f)
 
 
+
+_ACTION_WORDS = ('요청', '부탁', '필요', '확인', '제안', '전달', '보고', '문의', '협의', '진행', '예정', '요구',
+                 '지원', '검토', '해주', '해야', '해 주', '발송', '교체', '배송', '식사', '회식', '출고', '납품',
+                 '입고', '수거', '반품', '설치', '교육', '세팅', '재고 확보', '약속', '논의', '회신', '연락',
+                 '방문 요', '조율', '신청', '견적', '샘플', '증정', '정산', '결제', '상담 필요')
+
+
+def _split_action_trend(action_item, store_trend=''):
+    """조치사항 칸에 적힌 줄 중 '해야 할 일/요청'이 아닌 관찰·현황(매출 흐름, 분위기, 방문객 수 등)은
+    매장 동향으로 옮긴다. 반환: (조치사항, 매장 동향)."""
+    keep, moved = [], []
+    for ln in str(action_item or '').split('\n'):
+        t = ln.strip()
+        if not t:
+            continue
+        body = t.lstrip('-·•* ').strip()
+        if any(w in body for w in _ACTION_WORDS):
+            keep.append(ln.rstrip())
+        else:
+            moved.append(' - ' + body)
+    if not moved:
+        return str(action_item or ''), str(store_trend or '')
+    have = [x.strip().lstrip('-·•* ').strip() for x in str(store_trend or '').split('\n') if x.strip()]
+    add = [m for m in moved if m.strip().lstrip('-').strip() not in have]
+    trend = '\n'.join([x for x in str(store_trend or '').split('\n') if x.strip()] + add)
+    return '\n'.join(keep), trend
+
+
 def _reformat_visit_content_clean(text):
     """방문이력 '자사 주요내용'/'타사 주요내용'을 깔끔한 고정 형식으로 자동 정리한다 (수정사항).
 
@@ -10149,6 +10177,7 @@ def _upsert_visit_log(conn, *, store_name, visit_date, our_content='', competito
     행에 합쳐 넣되, 새로 들어오는 값이 비어 있으면(업로드 양식에 없는 항목) 기존 값을 그대로
     보존해서 수동으로 적어둔 진행상태·활동비 등을 업로드가 덮어써 날리지 않게 한다.
     manual(보고서작성 폼) 입력만 같은 날 여러 번 방문해도 각각 별개 행으로 쌓이게 둔다."""
+    action_item, store_trend = _split_action_trend(action_item, store_trend)
     now_str = datetime.now().strftime('%Y-%m-%d %H:%M')
     # 웹에서 어떻게 적었든 저장 시점에 [카테고리]/*브랜드/ - 설명 형식으로 자동 정리
     our_content, competitor_trend = _rebalance_visit_pair(our_content, competitor_trend)
@@ -10683,6 +10712,15 @@ def _build_store_card_data(store_name, year=None, author_name=''):
     visit_rows = [dict(r) for r in conn.execute(
         "SELECT * FROM store_visit_log WHERE store_name=? ORDER BY visit_date ASC, id ASC",
         (store_name,)).fetchall()]
+    try:
+        for _v in visit_rows:
+            _na, _nt = _split_action_trend(_v.get('action_item'), _v.get('store_trend'))
+            if _na != (_v.get('action_item') or ''):
+                conn.execute("UPDATE store_visit_log SET action_item=?, store_trend=? WHERE id=?", (_na, _nt, _v['id']))
+                _v['action_item'], _v['store_trend'] = _na, _nt
+        conn.commit()
+    except Exception:
+        pass
     total_visits = len(visit_rows)
     latest_visit = visit_rows[-1]['visit_date'] if visit_rows else ''
     ongoing_actions = sum(1 for v in visit_rows if (v.get('status') or '') == '진행중')
