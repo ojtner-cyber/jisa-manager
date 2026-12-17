@@ -2740,7 +2740,7 @@ function _renderVrLogForm(log, opts, rid, presetStoreName){
       <div>${lbl('매장 동향 (매장 분위기 · 매출 흐름 · 직원 동향)')}${txt('vre-trend', log.store_trend)}</div>
       <div>${lbl('자사 주요내용 (매장 의견 · 요청)')}${txt('vre-our', log.our_content)}</div>
       <div>${lbl('타사 주요내용')}${txt('vre-comp', log.competitor_trend)}</div>
-      <div>${lbl('조치사항 / 후속')}${txt('vre-action', log.action_item)}</div>
+      <div>${lbl('조치사항 / 후속 (해야 할 일 · 요청만 / 현황은 매장 동향에)')}${txt('vre-action', log.action_item)}</div>
       <div style="display:grid;grid-template-columns:1fr 1fr;gap:12px">
         <div>${lbl('완료(예정)일')}${inp('vre-due', log.due_date, 'date')}</div>
         <div>${lbl('진행상태')}${sel('vre-status', opts?.status, log.status)}</div>

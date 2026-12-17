@@ -220,6 +220,7 @@ def write_info_sheet(ws, data, names):
     cur += 1
     brand_cols = ['줄즈', '레카로', '원더폴드', '카오스', 'ABC디자인', '엔픽스', '타프토이즈']
     carried = data.get('carried_brands') or {}
+    carried = {b: (list(ps)[:5] if b == '타프토이즈' else list(ps)) for b, ps in carried.items()}
     n_rows = max([5] + [len(carried.get(b, [])) for b in brand_cols])
     for bi, b in enumerate(brand_cols):
         c1 = 2 + bi * 2
@@ -250,28 +251,25 @@ def write_info_sheet(ws, data, names):
     # 5. 최근 방문 요약 — 이력 탭에서 가장 최근 방문일의 행을 찾아오는 수식
     _section(ws, cur, 2, 15, '5. 최근 방문 요약')
     cur += 1
-    H = hist
+    lr = data.get('_latest_hist_row')   # 가장 최근 방문이 시작되는 이력 탭 행
 
-    def pick(col):
-        return (f"INDEX({H}!${col}$9:${col}$400,MATCH(MAX({H}!$B$9:$B$400),{H}!$B$9:$B$400,0))")
+    def ref(col):
+        return f"={hist}!{col}{lr}&\"\"" if lr else None
 
     ws.row_dimensions[cur].height = 19
     _put(ws, cur, 2, cur, 3, '방문일 · 목적', font=_font(10, True), fill=C_LABEL, align=_al('left'))
-    _put(ws, cur, 4, cur, 8,
-         f'=IFERROR(TEXT(MAX({H}!$B$9:$B$400),"yyyy-mm-dd")&"  ·  "&{pick("C")},"")')
+    _put(ws, cur, 4, cur, 8, f'=TEXT({hist}!B{lr},"yyyy-mm-dd")&"  ·  "&{hist}!C{lr}' if lr else None)
     _put(ws, cur, 9, cur, 10, '면담자', font=_font(10, True), fill=C_LABEL, align=_al('left'))
-    _put(ws, cur, 11, cur, 15, f'=IFERROR({pick("D")}&"","")')
+    _put(ws, cur, 11, cur, 15, ref('D'))
     cur += 1
     ws.row_dimensions[cur].height = 60
     _put(ws, cur, 2, cur, 3, '매장 동향', font=_font(10, True), fill=C_LABEL, align=_al('left'))
-    _put(ws, cur, 4, cur, 15, f'=IFERROR({pick("E")}&"","")', align=_al('left', 'top'))
+    _put(ws, cur, 4, cur, 15, ref('E'), align=_al('left', 'top'))
     cur += 1
     ws.row_dimensions[cur].height = 19.5
     _put(ws, cur, 2, cur, 3, '조치사항 · 요청', font=_font(10, True), fill=C_LABEL, align=_al('left'))
-    _put(ws, cur, 4, cur, 12, f'=IFERROR({pick("I")}&"","")', align=_al('left', 'top'))
-    _put(ws, cur, 13, cur, 15,
-         f'=IFERROR(IF({pick("K")}="","",{pick("K")}&IF({pick("J")}="",""," ("&TEXT({pick("J")},"mm/dd")&")")),"")',
-         font=_font(10, True), align=_al('center'))
+    _put(ws, cur, 4, cur, 12, ref('I'), align=_al('left', 'top'))
+    _put(ws, cur, 13, cur, 15, ref('K'), font=_font(10, True), align=_al('center'))
 
     ws.page_setup.orientation = 'portrait'
     ws.page_setup.fitToWidth = 1
@@ -561,6 +559,7 @@ def write_hist_sheet(ws, data, names, helpers):
         rows = [(cat, om.get(cat, ''), cm_.get(cat, '')) for cat in cats] or [('', '', '')]
         n = len(rows)
         start, end = r, r + n - 1
+        data['_latest_hist_row'] = start
 
         # 카테고리별 행 (F/G/H)
         for i, (cat, ot, ct) in enumerate(rows):
@@ -607,19 +606,7 @@ def write_hist_sheet(ws, data, names, helpers):
             ws.row_dimensions[end].height = (ws.row_dimensions[end].height or 30) + min(need_h - have_h, 400)
         r = end + 1
 
-    last = max(r - 1, 27)
-    # 빈 입력칸 서식 (사용자가 바로 이어서 적을 수 있게 27행까지 틀 유지)
-    for rr in range(r, last + 1):
-        ws.row_dimensions[rr].height = 30
-        for col in range(2, 15):
-            cell = ws.cell(row=rr, column=col)
-            cell.border = BD_THIN
-            cell.font = _font(10)
-            cell.alignment = _al('left' if col in (5, 7, 8, 9, 14) else 'center',
-                                 'top' if col in (5, 7, 8, 9, 14) else 'center')
-        ws.cell(row=rr, column=2).number_format = 'yyyy-mm-dd'
-        ws.cell(row=rr, column=10).number_format = 'yyyy-mm-dd'
-        ws.cell(row=rr, column=13).number_format = '#,##0"원"'
+    last = max(r - 1, 9)
 
     # 드롭다운
     for sqref, f in ((f'C9:C400', PURPOSES), ('F9:F400', CATS), ('K9:K400', STATUSES), ('L9:L400', EXPENSES)):

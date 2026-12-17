@@ -9805,6 +9805,26 @@ def _detect_category_from_text(text):
     return None
 
 
+_CATEGORY_TEXT_HINTS = (
+    ('카시트', ('카시트', '주니어', '아이소픽스', 'isofix', '신생아용 시트', '카싯')),
+    ('식탁의자', ('식탁의자', '하이체어', '아기의자')),
+    ('웨건', ('웨건',)),
+    ('아기침대', ('아기침대', '범퍼침대', '베시넷', '스누즈')),
+    ('유모차', ('유모차', '디럭스', '휴대용', '절충형')),
+)
+
+
+def _infer_category_fallback(text):
+    """브랜드 키워드로 못 찾은 항목의 설명에서 카테고리 단서를 찾는다 — 가장 많이 언급된 카테고리."""
+    low = (text or '').lower()
+    best, best_n = None, 0
+    for cat, words in _CATEGORY_TEXT_HINTS:
+        n = sum(low.count(w.lower()) for w in words)
+        if n > best_n:
+            best, best_n = cat, n
+    return best
+
+
 # 수정사항(Round B): "[브랜드명]\nL 요약..." 처럼 * 서브헤더 없이 괄호 제목 자체가 브랜드/제품명인
 # 옛 데이터 형식을 처리할 때, 이 목록에 있는 제목은 브랜드가 아니라 원래부터 카테고리/주제
 # 제목이므로 브랜드로 오인해 볼드 처리하지 않는다(그대로 카테고리 제목으로 유지).
@@ -9953,10 +9973,9 @@ def _rebalance_visit_pair(our, comp):
 
 
 
-_ACTION_WORDS = ('요청', '부탁', '필요', '확인', '제안', '전달', '보고', '문의', '협의', '진행', '예정', '요구',
-                 '지원', '검토', '해주', '해야', '해 주', '발송', '교체', '배송', '식사', '회식', '출고', '납품',
-                 '입고', '수거', '반품', '설치', '교육', '세팅', '재고 확보', '약속', '논의', '회신', '연락',
-                 '방문 요', '조율', '신청', '견적', '샘플', '증정', '정산', '결제', '상담 필요')
+_ACTION_WORDS = ('요청', '부탁', '요구', '전달', '회신', '발송', '교체', '배송', '식사', '회식', '반품', '납품',
+                 '입고', '출고', '설치', '견적', '샘플', '증정', '정산', '해주세요', '해 주세요', '확인필요',
+                 '확인 필요', '확인 요', '검토 요', '협의 요', '보고 요')
 
 
 def _split_action_trend(action_item, store_trend=''):
@@ -10080,6 +10099,24 @@ def _reformat_visit_content_clean(text):
                 cat_entries[cat] = []
                 cat_order.append(cat)
             cat_entries[cat].append((brand_raw, bullets))
+
+    # [기타]로 떨어진 항목도 브랜드/설명에 카테고리 단서(카시트·유모차 등)가 있으면 그 카테고리로 옮긴다
+    if '기타' in cat_entries:
+        stay = []
+        for brand_raw, bullets in cat_entries['기타']:
+            inferred = _infer_category_fallback((brand_raw or '') + ' ' + ' '.join(bullets))
+            if inferred and inferred != '기타':
+                if inferred not in cat_entries:
+                    cat_entries[inferred] = []
+                    cat_order.append(inferred)
+                cat_entries[inferred].append((brand_raw, bullets))
+            else:
+                stay.append((brand_raw, bullets))
+        if stay:
+            cat_entries['기타'] = stay
+        else:
+            del cat_entries['기타']
+            cat_order.remove('기타')
 
     out_parts = []
     for cat in cat_order:
@@ -12458,11 +12495,11 @@ def api_export_visit_report_by_store():
                         'rebalance_pair': _rebalance_visit_pair,
                         'value_with_bold_brand_lines': _value_with_bold_brand_lines}
             ws_info = wb.create_sheet(title=info_name)
-            visit_form_v2.write_info_sheet(ws_info, data, _names)
             ws_sales = wb.create_sheet(title=sales_name)
-            visit_form_v2.write_sales_sheet(ws_sales, data, _names, _helpers)
             ws_hist = wb.create_sheet(title=hist_name)
             visit_form_v2.write_hist_sheet(ws_hist, data, _names, _helpers)
+            visit_form_v2.write_sales_sheet(ws_sales, data, _names, _helpers)
+            visit_form_v2.write_info_sheet(ws_info, data, _names)
         except Exception:
             # 매장 하나에서 예상치 못한 오류가 나도 전체 다운로드가 실패하지 않도록 —
             # 해당 매장만 건너뛰고 나머지는 정상적으로 다운로드되게 한다.
