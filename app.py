@@ -6,6 +6,7 @@ from flask import Flask, render_template, request, jsonify, session, redirect, u
 import sqlite3, json, os, csv, io, re
 from datetime import date, datetime
 from functools import wraps
+import visit_form_v2
 try:
     import openpyxl
     from openpyxl.styles import Font, PatternFill, Alignment, Border, Side
@@ -331,8 +332,15 @@ def init_db():
         source TEXT DEFAULT 'manual',
         source_report_id INTEGER,
         created_at TEXT DEFAULT CURRENT_TIMESTAMP,
-        updated_at TEXT DEFAULT ''
+        updated_at TEXT DEFAULT '',
+        store_trend TEXT DEFAULT ''
     )""")
+    try:
+        _svl_cols = [r[1] for r in conn.execute("PRAGMA table_info(store_visit_log)").fetchall()]
+        if 'store_trend' not in _svl_cols:
+            conn.execute("ALTER TABLE store_visit_log ADD COLUMN store_trend TEXT DEFAULT ''")
+    except Exception:
+        pass
     try:
         conn.execute("CREATE INDEX IF NOT EXISTS idx_svl_store ON store_visit_log(store_name, visit_date)")
     except Exception:
@@ -9355,11 +9363,94 @@ def _detect_new_format_groups(wb):
     return groups
 
 
+def _parse_v2_info_sheet(ws):
+    """개정 양식('직원 현황' 라벨, B~O열) '_정보' 탭 파싱 — 매장명/지역/담당자/작성자 + 직원 현황 +
+    매장 현황 + 지역상품권. 최근 방문 요약 등 수식 칸은 이력 탭에서 계산되는 값이라 읽지 않는다."""
+    def cell(r, c):
+        try: return ws.cell(r, c).value
+        except Exception: return None
+
+    def norm(v): return str(v or '').replace(' ', '').strip()
+
+    def right_of(row, label, cols):
+        for c in cols:
+            if norm(cell(row, c)) == label:
+                for c2 in range(c + 1, 9 if c < 9 else 16):
+                    v = cell(row, c2)
+                    if v is not None and str(v).strip() != '':
+                        return str(v).strip()
+        return ''
+
+    top = min(ws.max_row, 60)
+    rows_by_label = {}
+    for r in range(1, top + 1):
+        for c in (2, 9):
+            lab = norm(cell(r, c))
+            if lab:
+                rows_by_label.setdefault((lab, c), r)
+    store_row = rows_by_label.get(('매장명', 2))
+    store_name = right_of(store_row, '매장명', (2,)) if store_row else ''
+    store_name = _re_visit.sub(r'\s*\([^)]*\)', '', store_name).strip()
+    region = right_of(store_row, '지역', (9,)) if store_row else ''
+    region = detect_region_from_name(store_name) or ('' if region in ('—', '-') else region)
+    mrow = rows_by_label.get(('담당자', 2))
+    manager = right_of(mrow, '담당자', (2,)) if mrow else ''
+    author = right_of(mrow, '작성자', (9,)) if mrow else ''
+
+    hdr_row = rows_by_label.get(('직원현황', 2))
+    staff_rows = []
+    status_row = voucher_row = brand_row = None
+    for r in range(1, ws.max_row + 1):
+        lab = norm(cell(r, 2))
+        if hdr_row and r > hdr_row and lab == '매장현황' and not status_row:
+            status_row = r
+        elif lab == '지역상품권' and not voucher_row:
+            voucher_row = r
+        elif lab.startswith('3.') and voucher_row:
+            brand_row = r
+            break
+    if hdr_row:
+        end = status_row or (hdr_row + 1)
+        group = None
+        for r in range(hdr_row + 1, end):
+            title = cell(r, 4); count = cell(r, 6); name = cell(r, 7); note = cell(r, 9)
+            title_s = str(title).strip() if title is not None and str(title).strip() else ''
+            if title_s:
+                group = {'title': title_s, 'count': str(count or '').strip(), 'entries': []}
+                staff_rows.append(group)
+            if group is None:
+                continue
+            if (name is not None and str(name).strip()) or (note is not None and str(note).strip()):
+                group['entries'].append({'name': str(name or '').strip(), 'note': str(note or '').strip()})
+    store_status_lines = []
+    if status_row:
+        stop = voucher_row or ws.max_row + 1
+        for r in range(status_row, stop):
+            v = cell(r, 4)
+            if v is not None and str(v).strip():
+                store_status_lines.append(str(v).strip())
+    voucher_rows = []
+    if voucher_row:
+        stop = brand_row or ws.max_row + 1
+        for r in range(voucher_row, stop):
+            d, f = cell(r, 4), cell(r, 6)
+            if (d is not None and str(d).strip()) or (f is not None and str(f).strip()):
+                voucher_rows.append({'label': str(d or '').strip(), 'detail': str(f or '').strip()})
+    return {'store_name': store_name, 'store_rank': '', 'manager': manager, 'author': author,
+            'region': region, 'staff_rows': staff_rows, 'store_status_lines': store_status_lines,
+            'voucher_rows': voucher_rows}
+
+
 def _parse_new_format_info_sheet(ws):
     """새 양식 '_정보'/'_기본정보' 탭 — 기본정보 + 매장현황(직원현황/매장현황/지역상품권) 파싱."""
     def cell(r, c):
         try: return ws.cell(r, c).value
         except Exception: return None
+
+    # 개정 양식(라벨이 '직원 현황')이면 전용 파서로
+    for _r in range(1, min(60, ws.max_row + 1)):
+        if str(cell(_r, 2) or '').replace(' ', '') == '직원현황' and str(cell(_r, 2)).strip() == '직원 현황':
+            return _parse_v2_info_sheet(ws)
 
     def find_row(label, max_row=50):
         for r in range(1, min(max_row, ws.max_row + 1)):
@@ -9465,12 +9556,75 @@ def _parse_new_format_info_sheet(ws):
     }
 
 
+def _parse_v2_hist_sheet(ws, hdr_row):
+    """개정 양식 '_이력' 탭 — 방문 1건이 카테고리 수만큼의 행으로 나뉘어 있다.
+    B 방문일 C 방문목적 D 면담자 E 매장 동향 F 카테고리 G 자사 H 타사 I 조치사항 J 완료(예정)일
+    K 진행상태 L 구분 M 금액 N 내용. 방문일이 있는 행에서 새 방문이 시작되고, 방문일이 빈 아래 행들은
+    같은 방문의 다른 카테고리다(병합된 칸은 첫 행에만 값이 있다)."""
+    def cell(r, c):
+        try: return ws.cell(r, c).value
+        except Exception: return None
+
+    def date_str(v):
+        if v is None or str(v).strip() == '': return ''
+        if hasattr(v, 'strftime'): return v.strftime('%Y-%m-%d')
+        return _normalize_visit_date_str(str(v).strip())
+
+    def txt(v):
+        return str(v).strip() if v is not None else ''
+
+    visits, cur = [], None
+    for r in range(hdr_row + 1, ws.max_row + 1):
+        vals = [cell(r, c) for c in range(2, 15)]
+        if all(v is None or str(v).strip() == '' for v in vals):
+            if cur is not None and r > hdr_row + 1:
+                # 완전히 빈 행은 표의 끝(서식만 남은 입력칸)
+                break
+            continue
+        vdate = date_str(cell(r, 2))
+        if vdate:
+            try:
+                amt = int(float(cell(r, 13))) if cell(r, 13) not in (None, '') else 0
+            except Exception:
+                amt = 0
+            cur = {'visit_date': vdate, 'purpose': txt(cell(r, 3)), 'contact_person': txt(cell(r, 4)),
+                   'store_trend': txt(cell(r, 5)), 'action_item': txt(cell(r, 9)),
+                   'due_date': date_str(cell(r, 10)), 'status': txt(cell(r, 11)),
+                   'expense_type': txt(cell(r, 12)), 'expense_amount': amt, 'expense_note': txt(cell(r, 14)),
+                   '_our': [], '_comp': []}
+            visits.append(cur)
+        if cur is None:
+            continue
+        cat, our, comp = txt(cell(r, 6)), txt(cell(r, 7)), txt(cell(r, 8))
+        # 병합 칸에 이어 적은 경우(방문일이 비어도 매장 동향/조치사항이 있으면 이어 붙임)
+        if not vdate:
+            for key, col in (('store_trend', 5), ('action_item', 9), ('expense_note', 14)):
+                extra = txt(cell(r, col))
+                if extra:
+                    cur[key] = (cur[key] + '\n' + extra) if cur[key] else extra
+        if our:
+            cur['_our'].append(f"[{cat}]\n{our}" if cat else our)
+        if comp:
+            cur['_comp'].append(f"[{cat}]\n{comp}" if cat else comp)
+    out = []
+    for v in visits:
+        v['our_content'] = '\n\n'.join(v.pop('_our'))
+        v['competitor_trend'] = '\n\n'.join(v.pop('_comp'))
+        out.append(v)
+    return out
+
+
 def _parse_new_format_hist_sheet(ws):
     """새 양식 '_이력' 탭 — 방문일/방문목적/면담자/자사주요내용/타사동향/조치사항/완료예정일/
     진행상태/활동비구분/활동비금액/활동비내용(B~L열)을 헤더행('방문일' 포함) 다음부터 읽는다."""
     def cell(r, c):
         try: return ws.cell(r, c).value
         except Exception: return None
+
+    # 개정 양식(매장 동향 · 카테고리 열)이면 전용 파서로
+    for _r in range(1, min(20, ws.max_row + 1)):
+        if str(cell(_r, 2) or '').strip() == '방문일' and str(cell(_r, 6) or '').strip() == '카테고리':
+            return _parse_v2_hist_sheet(ws, _r)
 
     def date_str(v):
         if v is None: return ''
@@ -9984,7 +10138,8 @@ def _split_out_requests(content):
 
 def _upsert_visit_log(conn, *, store_name, visit_date, our_content='', competitor_trend='', action_item='',
                        manager='', author='', purpose='', contact_person='', due_date='', status='',
-                       expense_type='', expense_amount=0, expense_note='', source='manual', source_report_id=None):
+                       expense_type='', expense_amount=0, expense_note='', source='manual', source_report_id=None,
+                       store_trend=''):
     """store_visit_log에 한 건 반영.
 
     수정(중복 방지): 업로드(출처 upload/upload_v3) 건은 "출처"가 아니라 (매장,방문일)만으로
@@ -10020,26 +10175,27 @@ def _upsert_visit_log(conn, *, store_name, visit_date, our_content='', competito
         expense_type = pick(expense_type, ex.get('expense_type'))
         expense_amount = pick(expense_amount, ex.get('expense_amount'))
         expense_note = pick(expense_note, ex.get('expense_note'))
+        store_trend = pick(store_trend, ex.get('store_trend'))
         manager = pick(manager, ex.get('manager'))
         author = pick(author, ex.get('author'))
         conn.execute("""UPDATE store_visit_log SET
             purpose=?, contact_person=?, our_content=?, competitor_trend=?, action_item=?, due_date=?, status=?,
             expense_type=?, expense_amount=?, expense_note=?, manager=?, author=?, source=?, source_report_id=?,
-            updated_at=?
+            updated_at=?, store_trend=?
             WHERE id=?""",
             (purpose, contact_person, our_content, competitor_trend, action_item, due_date, status,
              expense_type, expense_amount, expense_note, manager, author, source, source_report_id, now_str,
-             ex['id']))
+             store_trend, ex['id']))
         return ex['id']
     else:
         cur = conn.execute("""INSERT INTO store_visit_log
             (store_name, visit_date, purpose, contact_person, our_content, competitor_trend, action_item,
              due_date, status, expense_type, expense_amount, expense_note, manager, author, source,
-             source_report_id, created_at, updated_at)
-            VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+             source_report_id, created_at, updated_at, store_trend)
+            VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
             (store_name, visit_date, purpose, contact_person, our_content, competitor_trend, action_item,
              due_date, status, expense_type, expense_amount, expense_note, manager, author, source,
-             source_report_id, now_str, now_str))
+             source_report_id, now_str, now_str, store_trend))
         return cur.lastrowid
 
 
@@ -10432,6 +10588,10 @@ def _build_store_card_data(store_name, year=None, author_name=''):
         mo_ent['amount'] += r['total'] or 0
         mo_ent['qty'] += r['quantity'] or 0
 
+    product_monthly_qty = {pn: [(ent['months'].get(m) or {}).get('qty', 0) for m in range(1, 13)]
+                           for pn, ent in product_monthly_map.items()}
+    product_brand = {pn: ent['brand'] for pn, ent in product_monthly_map.items()}
+
     product_trends = []
     for i, p in enumerate(top5[:5], 1):
         ent = product_monthly_map.get(p['product'])
@@ -10584,6 +10744,7 @@ def _build_store_card_data(store_name, year=None, author_name=''):
         'brand_product_breakdown': brand_product_breakdown,
         'top5_products': top5,
         'product_trends': product_trends,
+        'product_monthly_qty': product_monthly_qty, 'product_brand': product_brand,
         'monthly_trend': monthly_trend,
         'brand_monthly': brand_monthly,
         'product_monthly': product_monthly,
@@ -10682,7 +10843,8 @@ def api_visit_report_upload():
                         action_item=row['action_item'], due_date=row['due_date'], status=row['status'],
                         expense_type=row['expense_type'], expense_amount=row['expense_amount'],
                         expense_note=row['expense_note'], manager=info.get('manager', ''),
-                        author=info.get('author', ''), source='upload_v3')
+                        author=info.get('author', ''), source='upload_v3',
+                        store_trend=row.get('store_trend', ''))
                     inserted += 1
                 except Exception as e:
                     errors.append(f"{fname}/{base}/{row.get('visit_date')}: {e}")
@@ -11156,11 +11318,13 @@ def api_visit_log_save():
             return jsonify({'ok': False, 'msg': '해당 방문이력을 찾을 수 없습니다'}), 404
         conn.execute("""UPDATE store_visit_log SET
             store_name=?, visit_date=?, purpose=?, contact_person=?, our_content=?, competitor_trend=?,
-            action_item=?, due_date=?, status=?, expense_type=?, expense_amount=?, expense_note=?, updated_at=?
+            action_item=?, due_date=?, status=?, expense_type=?, expense_amount=?, expense_note=?, updated_at=?,
+            store_trend=?
             WHERE id=?""",
             (store_name, visit_date, d.get('purpose',''), d.get('contact_person',''),
              *_rebalance_visit_pair(d.get('our_content',''), d.get('competitor_trend','')), d.get('action_item',''), d.get('due_date',''), d.get('status',''),
-             d.get('expense_type',''), expense_amount, d.get('expense_note',''), now_str, log_id))
+             d.get('expense_type',''), expense_amount, d.get('expense_note',''), now_str,
+             d.get('store_trend',''), log_id))
         _dedupe_visit_log(conn, store_name)
         conn.commit(); conn.close()
         return jsonify({'ok': True, 'id': log_id})
@@ -11179,7 +11343,8 @@ def api_visit_log_save():
                                     action_item=action_item, due_date=d.get('due_date',''),
                                     status=d.get('status',''), expense_type=d.get('expense_type',''),
                                     expense_amount=expense_amount, expense_note=d.get('expense_note',''),
-                                    manager=manager_field, author=manager_name, source='manual')
+                                    manager=manager_field, author=manager_name, source='manual',
+                                    store_trend=d.get('store_trend',''))
         _dedupe_visit_log(conn, store_name)
         conn.commit(); conn.close()
         return jsonify({'ok': True, 'id': new_id})
@@ -12250,12 +12415,16 @@ def api_export_visit_report_by_store():
                 hist_name = f"{base2}_이력"[:31]; suffix += 1
             used_names.add(info_name); used_names.add(sales_name); used_names.add(hist_name)
 
+            _names = {'info': info_name, 'sales': sales_name, 'hist': hist_name}
+            _helpers = {'group_blocks_by_category': _group_blocks_by_category,
+                        'rebalance_pair': _rebalance_visit_pair,
+                        'value_with_bold_brand_lines': _value_with_bold_brand_lines}
             ws_info = wb.create_sheet(title=info_name)
-            _write_store_info_sheet(wb, ws_info, data, FNAME)
+            visit_form_v2.write_info_sheet(ws_info, data, _names)
             ws_sales = wb.create_sheet(title=sales_name)
-            _write_store_sales_sheet(wb, ws_sales, data, FNAME)
+            visit_form_v2.write_sales_sheet(ws_sales, data, _names, _helpers)
             ws_hist = wb.create_sheet(title=hist_name)
-            _write_visit_log_sheet(ws_hist, data, FNAME)
+            visit_form_v2.write_hist_sheet(ws_hist, data, _names, _helpers)
         except Exception:
             # 매장 하나에서 예상치 못한 오류가 나도 전체 다운로드가 실패하지 않도록 —
             # 해당 매장만 건너뛰고 나머지는 정상적으로 다운로드되게 한다.

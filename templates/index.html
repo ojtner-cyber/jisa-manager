@@ -2737,6 +2737,7 @@ function _renderVrLogForm(log, opts, rid, presetStoreName){
         <div>${lbl('방문목적')}${sel('vre-purpose', opts?.purpose, log.purpose)}</div>
         <div>${lbl('면담자')}${inp('vre-contact', log.contact_person)}</div>
       </div>
+      <div>${lbl('매장 동향 (매장 분위기 · 매출 흐름 · 직원 동향)')}${txt('vre-trend', log.store_trend)}</div>
       <div>${lbl('자사 주요내용 (매장 의견 · 요청)')}${txt('vre-our', log.our_content)}</div>
       <div>${lbl('타사 주요내용')}${txt('vre-comp', log.competitor_trend)}</div>
       <div>${lbl('조치사항 / 후속')}${txt('vre-action', log.action_item)}</div>
@@ -2793,6 +2794,7 @@ async function submitVrEdit(rid){
     purpose: document.getElementById('vre-purpose').value,
     contact_person: document.getElementById('vre-contact').value.trim(),
     our_content: document.getElementById('vre-our').value,
+    store_trend: document.getElementById('vre-trend').value,
     competitor_trend: document.getElementById('vre-comp').value,
     action_item: document.getElementById('vre-action').value,
     due_date: document.getElementById('vre-due').value,
