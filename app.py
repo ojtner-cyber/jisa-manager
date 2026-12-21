@@ -5288,6 +5288,166 @@ def api_promo_tag_participation():
                      'participants': participants})
 
 
+def _promo_store_participation(year, min_stores=3, include_auto=True, gold=None, silver=None):
+    """연도별 매장 × 행사 참여 집계 — 등록 행사 + (선택) 비고란 자동 감지 행사를 같은 기준으로 모은다.
+    min_stores 미만의 매장만 참여한 표기(오타·1회성 메모)는 행사로 세지 않는다.
+    반환: dict(events=[...], stores=[...], gold=N, silver=N, total_store_count=N)"""
+    conn = get_db()
+    evs = [dict(r) for r in conn.execute(
+        """SELECT id, name, date_start, date_end, note_tags, exclude_keywords, exclude_items, terms_note
+           FROM promo_event WHERE substr(date_start,1,4)<=? AND substr(date_end,1,4)>=?
+           ORDER BY date_start""", (year, year)).fetchall()]
+    all_stores = [r[0] for r in conn.execute(
+        "SELECT name FROM branches WHERE status='운영중' ORDER BY name").fetchall()]
+    conn.close()
+
+    events = []   # {name, date_start, date_end, registered, store_agg}
+    for ev in evs:
+        agg = {}
+        for r in _promo_event_rows(ev):
+            if (r['sale_date'] or '')[:4] != year:
+                continue
+            st = (r['real_seller'] or '').strip()
+            if not st:
+                continue
+            g = agg.setdefault(st, {'qty': 0, 'amount': 0, 'last': ''})
+            g['qty'] += r['quantity'] or 0
+            g['amount'] += r['total'] or 0
+            g['last'] = max(g['last'], r['sale_date'] or '')
+        events.append({'name': ev['name'], 'date_start': ev['date_start'], 'date_end': ev['date_end'],
+                       'registered': True, 'store_agg': agg})
+    if include_auto:
+        for c in _promo_autodetect_candidates():
+            y_from, y_to = (c['date_from'] or '')[:4], (c['date_to'] or '')[:4]
+            if not y_from or y_from > year or y_to < year:
+                continue
+            events.append({'name': c['tag'], 'date_start': c['date_from'], 'date_end': c['date_to'],
+                           'registered': False,
+                           'store_agg': {k: {'qty': v['qty'], 'amount': v['amount'], 'last': c['date_to']}
+                                         for k, v in c['store_agg'].items()}})
+    events = [e for e in events if len(e['store_agg']) >= max(1, min_stores)]
+    events.sort(key=lambda e: (e['date_start'] or '', e['name']))
+
+    n_ev = len(events)
+    if gold is None:
+        gold = max(1, -(-n_ev * 6 // 10))      # 행사의 60% 이상 참여
+    if silver is None:
+        silver = max(1, -(-n_ev * 3 // 10))    # 30% 이상 참여
+    names = list(all_stores)
+    seen = set(names)
+    for e in events:
+        for st in e['store_agg']:
+            if st not in seen:
+                seen.add(st); names.append(st)
+    stores = []
+    for st in names:
+        joined = [(e['name'], e['store_agg'][st]) for e in events if st in e['store_agg']]
+        cnt = len(joined)
+        stores.append({
+            'store': st, 'count': cnt,
+            'rate': round(cnt / n_ev * 100, 1) if n_ev else 0,
+            'qty': sum(j[1]['qty'] for j in joined), 'amount': sum(j[1]['amount'] for j in joined),
+            'last_date': max([j[1]['last'] for j in joined] or ['']),
+            'events': [j[0] for j in joined],
+            'tier': '골드' if cnt >= gold else ('실버' if cnt >= silver else ('일반' if cnt else '미참여')),
+        })
+    stores.sort(key=lambda x: (-x['count'], -x['amount'], x['store']))
+    for i, x in enumerate(stores, 1):
+        x['rank'] = i
+    return {'events': events, 'stores': stores, 'gold': gold, 'silver': silver,
+            'total_store_count': len(all_stores), 'event_count': n_ev}
+
+
+def _promo_ranking_args():
+    year = request.args.get('year', '').strip() or str(datetime.now().year)
+    ms = request.args.get('min_stores', type=int)
+    return dict(year=year,
+                min_stores=3 if ms is None else ms,
+                include_auto=request.args.get('include_auto', '1') != '0',
+                gold=request.args.get('gold', type=int),
+                silver=request.args.get('silver', type=int))
+
+
+@app.route("/api/promo-events/store-ranking")
+@login_required
+def api_promo_store_ranking():
+    """매장별 행사 참여 랭킹 — 연도 안에서 매장이 몇 개 행사에 참여했는지, 어떤 행사였는지."""
+    d = _promo_store_participation(**_promo_ranking_args())
+    return jsonify({'ok': True, 'year': _promo_ranking_args()['year'], 'gold': d['gold'], 'silver': d['silver'],
+                    'event_count': d['event_count'], 'total_store_count': d['total_store_count'],
+                    'events': [dict(name=e['name'], date_start=e['date_start'], date_end=e['date_end'],
+                                    registered=e['registered'], store_count=len(e['store_agg']))
+                               for e in d['events']],
+                    'stores': d['stores']})
+
+
+@app.route("/api/export/xlsx/promo-store-ranking")
+@login_required
+def export_xlsx_promo_store_ranking():
+    """매장별 행사 참여 엑셀 — 1시트 매장 랭킹(등급·참여 행사 목록), 2시트 매장×행사 참여 매트릭스."""
+    from openpyxl.styles import PatternFill, Font, Alignment, Border, Side
+    from openpyxl.utils import get_column_letter as GL
+    args = _promo_ranking_args()
+    d = _promo_store_participation(**args)
+    FN = '맑은 고딕'
+    thin = Side(style='thin', color='BFBFBF'); bd = Border(left=thin, right=thin, top=thin, bottom=thin)
+    hdr_fill = PatternFill('solid', fgColor='F2F2F2')
+    wb = openpyxl.Workbook()
+
+    def head(ws, row, vals, start=2):
+        for i, v in enumerate(vals):
+            c = ws.cell(row=row, column=start + i, value=v)
+            c.font = Font(name=FN, size=9, bold=True); c.fill = hdr_fill; c.border = bd
+            c.alignment = Alignment(horizontal='center', vertical='center', wrap_text=True)
+
+    ws = wb.active; ws.title = '매장별 행사 참여'
+    ws.sheet_view.showGridLines = False
+    ws.cell(row=2, column=2, value=f"{args['year']}년 매장별 행사 참여 현황").font = Font(name=FN, size=16, bold=True)
+    ws.cell(row=3, column=2, value=(f"집계 행사 {d['event_count']}개  ·  골드 {d['gold']}회 이상  ·  실버 {d['silver']}회 이상"
+                                     f"  ·  행사당 최소 {args['min_stores']}개 매장 참여 기준")).font = Font(name=FN, size=10)
+    head(ws, 5, ['순위', '매장명', '등급', '참여 행사수', '참여율', '판매수량', '판매금액', '마지막 참여일', '참여 행사'])
+    tier_fill = {'골드': 'FFF2CC', '실버': 'EDEDED'}
+    r = 6
+    for x in d['stores']:
+        vals = [x['rank'], x['store'], x['tier'], x['count'], x['rate'] / 100, x['qty'], x['amount'],
+                x['last_date'], ', '.join(x['events'])]
+        for i, v in enumerate(vals):
+            c = ws.cell(row=r, column=2 + i, value=v)
+            c.font = Font(name=FN, size=9, bold=(i == 2 and x['tier'] == '골드')); c.border = bd
+            c.alignment = Alignment(horizontal='left' if i in (1, 8) else 'center' if i in (0, 2, 3, 4, 7) else 'right',
+                                    vertical='center', wrap_text=(i == 8))
+            if i == 4: c.number_format = '0.0%'
+            if i in (5, 6): c.number_format = '#,##0'
+            if i == 2 and x['tier'] in tier_fill:
+                c.fill = PatternFill('solid', fgColor=tier_fill[x['tier']])
+        if x['events']:
+            ws.row_dimensions[r].height = max(18, 12.5 * (1 + len(', '.join(x['events'])) // 70))
+        r += 1
+    for col, w in zip('BCDEFGHIJ', (7, 24, 8, 11, 9, 11, 14, 13, 70)):
+        ws.column_dimensions[col].width = w
+    ws.freeze_panes = 'D6'
+
+    ws2 = wb.create_sheet('매장×행사 매트릭스')
+    ws2.sheet_view.showGridLines = False
+    head(ws2, 2, ['매장명', '참여 행사수'] + [e['name'] for e in d['events']])
+    ws2.row_dimensions[2].height = 42
+    for ri, x in enumerate(d['stores'], 3):
+        for ci, v in enumerate([x['store'], x['count']], 2):
+            c = ws2.cell(row=ri, column=ci, value=v); c.font = Font(name=FN, size=9); c.border = bd
+            c.alignment = Alignment(horizontal='left' if ci == 2 else 'center', vertical='center')
+        for j, e in enumerate(d['events']):
+            c = ws2.cell(row=ri, column=4 + j, value=('O' if x['store'] in e['store_agg'] else None))
+            c.font = Font(name=FN, size=9); c.border = bd; c.alignment = Alignment(horizontal='center')
+    ws2.column_dimensions['B'].width = 24; ws2.column_dimensions['C'].width = 11
+    for j in range(len(d['events'])):
+        ws2.column_dimensions[GL(4 + j)].width = 11
+    ws2.freeze_panes = 'D3'
+
+    bio = io.BytesIO(); wb.save(bio); bio.seek(0)
+    return send_file(bio, as_attachment=True, download_name=f"{args['year']}_매장별_행사참여.xlsx",
+                     mimetype='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')
+
+
 @app.route("/api/export/xlsx/promo-events-overview")
 @login_required
 def export_xlsx_promo_events_overview():
@@ -5620,6 +5780,10 @@ def export_xlsx_event_report():
     if ev_for_filter:
         cand_rows = _promo_filter_candidate_rows(cand_rows, ev_for_filter)
     rows = [dict(r) for r in cand_rows]
+    for r in rows:   # 매장명/수량/금액이 비어있는 전표가 있어도 정렬·합계에서 오류가 나지 않게 보정
+        r['real_seller'] = (r.get('real_seller') or '').strip() or '(미상)'
+        r['quantity'] = r.get('quantity') or 0
+        r['total'] = r.get('total') or 0
 
     total_qty = sum(r['quantity'] or 0 for r in rows)
     total_amt = sum(r['total'] or 0 for r in rows)

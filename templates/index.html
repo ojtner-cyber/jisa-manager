@@ -1793,6 +1793,43 @@ td.center{text-align:center}
         </table></div>
       </div>
 
+      <!-- 매장별 행사 참여 랭킹 -->
+      <div style="background:var(--paper);border:1.5px solid var(--border);border-radius:var(--r-lg);padding:16px 20px;margin-bottom:20px">
+        <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:10px">
+          <div>
+            <div style="font-size:13px;font-weight:700;color:var(--t-900)">🏆 매장별 행사 참여 랭킹</div>
+            <div style="font-size:11px;color:var(--t-300);margin-top:2px">위 연간 행사(등록 + 비고란 자동 감지)에 매장이 몇 번 참여했는지 모아서, 많이 참여한 매장을 확인한다</div>
+          </div>
+          <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
+            <button class="btn btn-ghost btn-sm" onclick="downloadPromoRankingExcel()">📥 엑셀</button>
+            <button class="btn btn-primary btn-sm" onclick="loadPromoStoreRanking()">조회</button>
+          </div>
+        </div>
+        <div style="display:flex;gap:14px;flex-wrap:wrap;align-items:center;margin-top:12px;font-size:12px;color:var(--t-500)">
+          <label>행사당 최소 참여 매장 <input id="pr-min" type="number" min="1" value="3" style="width:56px;padding:4px 6px;border:1px solid var(--border);border-radius:6px"> 곳 이상</label>
+          <label>골드 <input id="pr-gold" type="number" min="1" placeholder="자동" style="width:56px;padding:4px 6px;border:1px solid var(--border);border-radius:6px"> 회 이상</label>
+          <label>실버 <input id="pr-silver" type="number" min="1" placeholder="자동" style="width:56px;padding:4px 6px;border:1px solid var(--border);border-radius:6px"> 회 이상</label>
+          <label><input id="pr-auto" type="checkbox" checked> 자동 감지 행사 포함</label>
+          <select id="pr-tier" onchange="renderPromoStoreRanking()" style="padding:4px 6px;border:1px solid var(--border);border-radius:6px">
+            <option value="">전체 등급</option><option>골드</option><option>실버</option><option>일반</option><option>미참여</option>
+          </select>
+        </div>
+        <div id="pr-summary" style="margin:12px 0;font-size:12px;color:var(--t-500)"></div>
+        <div class="tw" style="max-height:520px;overflow:auto">
+          <table><thead><tr>
+            <th style="width:6%;text-align:center">순위</th>
+            <th style="width:22%">매장</th>
+            <th style="width:8%;text-align:center">등급</th>
+            <th style="width:9%;text-align:center">참여 행사</th>
+            <th style="width:8%;text-align:center">참여율</th>
+            <th style="width:12%;text-align:right">매출</th>
+            <th style="width:10%;text-align:center">마지막 참여</th>
+            <th>참여한 행사</th>
+          </tr></thead>
+          <tbody id="pr-tbody"><tr><td colspan="8" style="text-align:center;color:var(--t-300);padding:20px 0">조회를 누르면 올해 행사 참여 현황이 나옵니다</td></tr></tbody>
+        </table></div>
+      </div>
+
       <!-- 행사 참여 상세 (매장별 참여 현황) -->
       <div id="promo-ev-detail-wrap" style="display:none;background:var(--paper);border:1.5px solid var(--border);border-radius:var(--r-lg);padding:16px 20px;margin-bottom:20px">
         <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:14px;flex-wrap:wrap;gap:10px">
@@ -4458,6 +4495,52 @@ function renderPromoDetail(r, isAuto){
     <td style="text-align:right">${p.participated?N(p.amount)+'원':'-'}</td>
   </tr>`).join('');
   document.getElementById('promo-ev-detail-wrap').scrollIntoView({behavior:'smooth', block:'start'});
+}
+
+
+// ── 매장별 행사 참여 랭킹 ──
+let promoRankingData=null;
+function _prParams(){
+  const p=new URLSearchParams();
+  p.set('year', document.getElementById('promo-ov-year')?.value||new Date().getFullYear());
+  const v=id=>document.getElementById(id)?.value;
+  if(v('pr-min')) p.set('min_stores', v('pr-min'));
+  if(v('pr-gold')) p.set('gold', v('pr-gold'));
+  if(v('pr-silver')) p.set('silver', v('pr-silver'));
+  p.set('include_auto', document.getElementById('pr-auto')?.checked?'1':'0');
+  return p;
+}
+async function loadPromoStoreRanking(){
+  document.getElementById('pr-tbody').innerHTML='<tr><td colspan="8" style="text-align:center;color:var(--t-300);padding:20px 0">집계 중...</td></tr>';
+  const r=await api(`/api/promo-events/store-ranking?${_prParams()}`);
+  if(!r?.ok){ toast('불러오기에 실패했어요', false); return; }
+  promoRankingData=r;
+  document.getElementById('pr-gold').placeholder=String(r.gold);
+  document.getElementById('pr-silver').placeholder=String(r.silver);
+  renderPromoStoreRanking();
+}
+function renderPromoStoreRanking(){
+  const r=promoRankingData; if(!r) return;
+  const tier=document.getElementById('pr-tier')?.value||'';
+  const cnt=t=>r.stores.filter(s=>s.tier===t).length;
+  document.getElementById('pr-summary').innerHTML=
+    `${r.year}년 집계 행사 <b>${r.event_count}개</b> · 골드(${r.gold}회↑) <b>${cnt('골드')}곳</b> · 실버(${r.silver}회↑) <b>${cnt('실버')}곳</b> · 일반 <b>${cnt('일반')}곳</b> · 미참여 <b>${cnt('미참여')}곳</b>`;
+  const tc={'골드':'#B7791F','실버':'#6B7280','일반':'#374151','미참여':'#9CA3AF'};
+  const rows=r.stores.filter(s=>!tier||s.tier===tier);
+  document.getElementById('pr-tbody').innerHTML=rows.length?rows.map(s=>`<tr>
+    <td style="text-align:center">${s.rank}</td>
+    <td style="font-weight:600">${s.store}</td>
+    <td style="text-align:center;font-weight:700;color:${tc[s.tier]}">${s.tier}</td>
+    <td style="text-align:center">${s.count}회</td>
+    <td style="text-align:center">${s.rate}%</td>
+    <td style="text-align:right">${s.amount?N(s.amount)+'원':'-'}</td>
+    <td style="text-align:center;font-size:12px;color:var(--t-300)">${s.last_date||'-'}</td>
+    <td style="font-size:11.5px;color:var(--t-500)">${s.events.join(', ')||'-'}</td>
+  </tr>`).join(''):'<tr><td colspan="8" style="text-align:center;color:var(--t-300);padding:20px 0">해당하는 매장이 없습니다</td></tr>';
+}
+function downloadPromoRankingExcel(){
+  window.location.href=`/api/export/xlsx/promo-store-ranking?${_prParams()}`;
+  toast('매장별 행사 참여 엑셀 다운로드 중...');
 }
 
 function downloadPromoOverviewExcel(){
