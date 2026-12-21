@@ -4467,14 +4467,14 @@ async function deletePromoEventRow(id){
 
 async function openPromoEventParticipation(id){
   currentPromoEventId=id; currentPromoTag=null;
-  const r=await api(`/api/promo-events/${id}/participation`);
+  const r=await api(`/api/promo-events/${id}/participation?year=${document.getElementById('promo-ov-year')?.value||''}`);
   if(!r?.ok){ toast(r?.msg||'불러오기에 실패했습니다', false); return; }
   renderPromoDetail(r);
 }
 
 async function openPromoTagParticipation(tag){
   currentPromoEventId=null; currentPromoTag=tag;
-  const r=await api(`/api/promo-events/tag-participation?tag=${encodeURIComponent(tag)}`);
+  const r=await api(`/api/promo-events/tag-participation?tag=${encodeURIComponent(tag)}&year=${document.getElementById('promo-ov-year')?.value||''}`);
   if(!r?.ok){ toast(r?.msg||'불러오기에 실패했습니다', false); return; }
   renderPromoDetail(r, true);
 }

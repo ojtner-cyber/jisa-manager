@@ -4084,7 +4084,16 @@ def _promo_filter_candidate_rows(cand_rows, ev):
     out = []
     for r in cand_rows:
         note_text = r['note'] or ''
-        if not any(_note_contains_tag(note_text, t) for t in tags):
+        matched = [t for t in tags if _note_contains_tag(note_text, t)]
+        if not matched:
+            continue
+        # '특별행사'처럼 짧은 표기는, 같은 비고에 '12월특별행사'·'11월 특별행사' 같은 더 구체적인
+        # 행사 표기가 있으면 그쪽 행사로만 잡히게 해서 숫자가 이중으로 합쳐지지 않게 한다
+        longer = [t for t in _note_event_tokens(note_text)]
+        def _swallowed(tag):
+            tn = re.sub(r'\s+', '', tag)
+            return any(tn != lt and tn in lt for lt in longer)
+        if all(_swallowed(t) for t in matched):
             continue
         if exclude_kw and any(kw in note_text for kw in exclude_kw):
             continue
@@ -5003,7 +5012,7 @@ def api_promo_event_rates_upload(event_id):
 # 데이터를 그대로 활용해서, 1~12월 전체 행사를 한눈에 보고 참여율·참여매장을 확인하는 기능.
 # ══════════════════════════════════════════════════════════════════
 
-def _promo_event_rows(ev):
+def _promo_event_rows(ev, year=None):
     """행사 기간(date_start~date_end) 안에서, 이 행사의 비고 표기·제외 조건에 맞는 판매건만 가져온다.
     연간 개요/참여매장 현황/연간 엑셀에서 반복해서 쓰는 조회 로직을 한 곳에 모아둔 것."""
     tags = _promo_event_tags(ev)
@@ -5018,6 +5027,8 @@ def _promo_event_rows(ev):
         q += " AND sale_date >= ?"; params.append(ev['date_start'])
     if ev.get('date_end'):
         q += " AND sale_date <= ?"; params.append(ev['date_end'])
+    if year:
+        q += " AND substr(sale_date,1,4) = ?"; params.append(str(year))
     cand_rows = conn.execute(q, params).fetchall()
     conn.close()
     return _promo_filter_candidate_rows(cand_rows, ev)
@@ -5033,10 +5044,28 @@ def _all_active_store_names():
 
 _PROMO_NAME_SUFFIXES = ['감사제', '프로모션', '이벤트', '런칭전', '런칭', '위크', '특가전', '할인전',
                          '페스티벌', '챌린지', '기획전', '행사']
-_PROMO_NAME_RE = re.compile(r'[가-힣A-Za-z0-9]{1,10}(?:' + '|'.join(_PROMO_NAME_SUFFIXES) + ')')
+_PROMO_SPACE_SUFFIXES = ['감사제', '프로모션', '위크']          # "줄즈 감사제"처럼 띄어 쓴 표기도 허용
+_PROMO_NAME_RE = re.compile(
+    r'(?:\d{1,2}월\s?)?[가-힣A-Za-z0-9]{1,10}(?:\s?(?:' + '|'.join(_PROMO_SPACE_SUFFIXES) + r')|(?:'
+    + '|'.join(s_ for s_ in _PROMO_NAME_SUFFIXES if s_ not in _PROMO_SPACE_SUFFIXES) + '))')
 
 
-def _promo_autodetect_candidates(min_count=2):
+def _note_event_tokens(note):
+    """비고 한 줄에서 '행사로 보이는 표기'를 모두 뽑는다(공백 제거한 표기, 독립 단어인 것만).
+    '11월 특별행사'처럼 월과 띄어 쓴 것도 하나의 표기('11월특별행사')로 본다."""
+    out = []
+    note = note or ''
+    for m in _PROMO_NAME_RE.finditer(note):
+        before = note[m.start() - 1] if m.start() > 0 else None
+        if not _tag_boundary_ok(before):
+            continue
+        tok = re.sub(r'\s+', '', m.group(0))
+        if tok not in out:
+            out.append(tok)
+    return out
+
+
+def _promo_autodetect_candidates(min_count=2, year=None):
     """비고란에서 아직 등록되지 않은 '행사로 보이는' 표기를 전부 찾아, 표기별로 참여 매장(+매장별
     수량·매출)·감지된 기간(첫 등장일~마지막 등장일)까지 집계해서 돌려준다. 수정사항: 이제 사람이
     행사명을 등록하지 않아도 — 기간을 스스로 감지하고, 그 기간에 어떤 매장이 얼마나 참여했는지
@@ -5054,19 +5083,13 @@ def _promo_autodetect_candidates(min_count=2):
 
     cand = {}
     for r in rows:
+        if year and (r['sale_date'] or '')[:4] != str(year):
+            continue   # 선택한 연도의 판매건만 집계 (전년도 판매는 제외)
         note = r['note'] or ''
-        seen_in_row = set()  # 같은 전표 비고에 같은 표기가 여러 번 매치되는 중복 집계 방지
-        for m in _PROMO_NAME_RE.finditer(note):
-            tok = m.group(0)
-            idx = m.start()
-            before = note[idx - 1] if idx > 0 else None
-            if not _tag_boundary_ok(before):
+        for tok_norm in _note_event_tokens(note):
+            if tok_norm in existing_tags_norm:
                 continue
-            tok_norm = re.sub(r'\s+', '', tok)
-            if tok_norm in existing_tags_norm or tok_norm in seen_in_row:
-                continue
-            seen_in_row.add(tok_norm)
-            g = cand.setdefault(tok_norm, {'tag': tok, 'count': 0, 'dates': [], 'store_agg': {}})
+            g = cand.setdefault(tok_norm, {'tag': tok_norm, 'count': 0, 'dates': [], 'store_agg': {}})
             g['count'] += 1
             if r['sale_date']:
                 g['dates'].append(r['sale_date'])
@@ -5119,7 +5142,12 @@ def api_promo_events_overview():
     out = []
     for ev_row in evs:
         ev = dict(ev_row)
-        rows = _promo_event_rows(ev)
+        rows = _promo_event_rows(ev, year)
+        if not rows and (ev['date_start'] or '')[:4] != year:
+            continue   # 전년도에 시작했고 올해 판매가 없으면 올해 개요에서는 뺀다
+        _dts = sorted(r['sale_date'] for r in rows if r['sale_date'])
+        if _dts:   # 기간도 선택 연도 안의 실제 판매 기간으로 표시
+            ev['date_start'], ev['date_end'] = _dts[0], _dts[-1]
         store_set = set((r['real_seller'] or '').strip() for r in rows if (r['real_seller'] or '').strip())
         qty = sum(r['quantity'] or 0 for r in rows)
         amount = sum(r['total'] or 0 for r in rows)
@@ -5135,11 +5163,7 @@ def api_promo_events_overview():
 
     # 수정사항: 행사명을 일일이 등록하지 않아도, 비고란에서 자동 감지된 표기는 스스로 감지한
     # 기간·참여 매장·참여율과 함께 바로 목록에 올라온다 (등록은 선택사항일 뿐 필수가 아니다)
-    for c in _promo_autodetect_candidates():
-        y_from = (c['date_from'] or '')[:4]
-        y_to = (c['date_to'] or '')[:4]
-        if not y_from or not y_to or y_from > year or y_to < year:
-            continue
+    for c in _promo_autodetect_candidates(year=year):
         out.append({
             'id': None, 'tag': c['tag'], 'registered': False,
             'name': c['tag'], 'date_start': c['date_from'], 'date_end': c['date_to'],
@@ -5168,7 +5192,7 @@ def api_promo_event_participation(event_id):
     all_stores = [r[0] for r in conn.execute("SELECT name FROM branches WHERE status='운영중' ORDER BY name").fetchall()]
     conn.close()
 
-    rows = _promo_event_rows(ev)
+    rows = _promo_event_rows(ev, request.args.get('year', '').strip() or None)
     store_agg = {}
     for r in rows:
         s = (r['real_seller'] or '').strip()
@@ -5245,13 +5269,15 @@ def api_promo_tag_participation():
     if not tag:
         return jsonify({'ok': False, 'msg': '행사 표기가 필요합니다'}), 400
     conn = get_db()
+    _yr = request.args.get('year', '').strip()
+    _kw = re.sub(r'\s+', '', tag)
     cand_rows = conn.execute(
-        "SELECT sale_date, real_seller, quantity, total, note FROM sales_data WHERE note LIKE ?",
-        (f'%{tag}%',)).fetchall()
+        "SELECT sale_date, real_seller, quantity, total, note FROM sales_data WHERE note IS NOT NULL AND note!=''"
+        + (" AND substr(sale_date,1,4)=?" if _yr else ""), ((_yr,) if _yr else ())).fetchall()
     all_stores = [r[0] for r in conn.execute("SELECT name FROM branches WHERE status='운영중' ORDER BY name").fetchall()]
     conn.close()
 
-    rows = [r for r in cand_rows if _note_contains_tag(r['note'] or '', tag)]
+    rows = [r for r in cand_rows if _kw in _note_event_tokens(r['note'] or '')]
     store_agg = {}
     dates = []
     for r in rows:
@@ -5304,9 +5330,7 @@ def _promo_store_participation(year, min_stores=3, include_auto=True, gold=None,
     events = []   # {name, date_start, date_end, registered, store_agg}
     for ev in evs:
         agg = {}
-        for r in _promo_event_rows(ev):
-            if (r['sale_date'] or '')[:4] != year:
-                continue
+        for r in _promo_event_rows(ev, year):
             st = (r['real_seller'] or '').strip()
             if not st:
                 continue
@@ -5317,10 +5341,7 @@ def _promo_store_participation(year, min_stores=3, include_auto=True, gold=None,
         events.append({'name': ev['name'], 'date_start': ev['date_start'], 'date_end': ev['date_end'],
                        'registered': True, 'store_agg': agg})
     if include_auto:
-        for c in _promo_autodetect_candidates():
-            y_from, y_to = (c['date_from'] or '')[:4], (c['date_to'] or '')[:4]
-            if not y_from or y_from > year or y_to < year:
-                continue
+        for c in _promo_autodetect_candidates(year=year):
             events.append({'name': c['tag'], 'date_start': c['date_from'], 'date_end': c['date_to'],
                            'registered': False,
                            'store_agg': {k: {'qty': v['qty'], 'amount': v['amount'], 'last': c['date_to']}
@@ -5469,8 +5490,15 @@ def export_xlsx_promo_events_overview():
         ev['_ukey'] = ev['id']
     total_store_count = len(all_stores)
     ev_store_agg = {}
+    _kept = []
     for ev in events:
-        rows = _promo_event_rows(ev)
+        rows = _promo_event_rows(ev, year)
+        if not rows and (ev['date_start'] or '')[:4] != year:
+            continue   # 전년도 행사이고 올해 판매가 없으면 제외
+        _dts = sorted(r['sale_date'] for r in rows if r['sale_date'])
+        if _dts:
+            ev['date_start'], ev['date_end'] = _dts[0], _dts[-1]   # 선택 연도 안의 실제 기간
+        _kept.append(ev)
         agg = {}
         for r in rows:
             s = (r['real_seller'] or '').strip()
@@ -5480,13 +5508,11 @@ def export_xlsx_promo_events_overview():
             g['qty'] += r['quantity'] or 0
             g['amount'] += r['total'] or 0
         ev_store_agg[ev['_ukey']] = agg
+    events = _kept
 
     # 수정사항: 등록하지 않은(자동 감지된) 행사 표기도 연간 전체 엑셀에 함께 담는다 —
     # 등록을 안 해도 1~12월 전체 개요에서 빠지지 않도록 하기 위함
-    for c in _promo_autodetect_candidates():
-        y_from = (c['date_from'] or '')[:4]; y_to = (c['date_to'] or '')[:4]
-        if not y_from or not y_to or y_from > year or y_to < year:
-            continue
+    for c in _promo_autodetect_candidates(year=year):
         ukey = f"tag:{c['tag']}"
         # 수정사항: "(자동감지)" 표기 제거 — 등록 여부와 상관없이 행사명만 그대로 보여준다
         events.append({'id': None, '_ukey': ukey, 'name': c['tag'],
