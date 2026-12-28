@@ -2008,7 +2008,7 @@ def normalize_item_name(name):
     [카오스]클랩하이체어_비치_내츄럴 → [카오스]클랩하이체어
     [원더폴드]W시리즈 엘리트프로_2인승_제트블랙 → [원더폴드]W시리즈 엘리트프로
     """
-    if not name: return name
+    if not name: return ''
     import re
     # 언더바 이후 모든 내용 제거 (색상, 옵션, 한정판 등)
     cleaned = re.sub(r'_.*$', '', name).strip()
@@ -2046,6 +2046,7 @@ PRODUCT_LABEL_EXCLUDE = {
 
 def is_product_excluded(brand, item_name):
     """해당 브랜드의 제외 목록에 포함된 제품인지 확인 (item_name 원문 기준 부분일치)"""
+    item_name = item_name or ''
     for excl in PRODUCT_LABEL_EXCLUDE.get(brand, []):
         if excl in item_name:
             return True
@@ -2053,6 +2054,7 @@ def is_product_excluded(brand, item_name):
 
 def get_custom_product_label(brand, item_name):
     """브랜드별 특수 제품 라벨 규칙. 매칭되면 라벨 문자열, 아니면 None(기본 규칙 사용)"""
+    item_name = item_name or ''
     if brand == '원더폴드':
         # 수정5: L2/L4/W2/W4/W2슈퍼맨/W4슈퍼맨/W2폭스/W4폭스
         base = 'L' if 'L시리즈' in item_name else ('W' if 'W시리즈' in item_name else None)
@@ -3410,7 +3412,7 @@ def export_xlsx_monthly():
             f"SELECT DISTINCT CAST(strftime('%m',sale_date) AS INTEGER) m "
             f"FROM sales_data WHERE sale_date LIKE '{year}%' AND sale_date!='' "
             f"ORDER BY m").fetchall()
-        months = [r[0] for r in months_raw] or list(range(1,13))
+        months = [r[0] for r in months_raw if r[0]] or list(range(1,13))
 
     # 매장 목록
     seller_cond   = "AND real_seller=?" if seller else ""
@@ -3527,6 +3529,7 @@ def export_xlsx_monthly():
         brand_products[b] = sort_product_labels(b, brand_products[b])
 
     def match_brand_product(brand, item_name):
+        item_name = item_name or ''
         if is_product_excluded(brand, item_name): return None  # 수정2
         if brand == '타프토이즈':
             return '전체'
@@ -3791,7 +3794,7 @@ def export_xlsx_monthly():
         if not ng or ng=='기타': continue
         key=(ng,nn)
         if key not in merged: merged[key]={'item_group':ng,'item_name':nn,'qty':0,'total':0,'cnt':0}
-        merged[key]['qty']+=r['qty']; merged[key]['total']+=r['total']; merged[key]['cnt']+=r['cnt']
+        merged[key]['qty']+=r['qty'] or 0; merged[key]['total']+=r['total'] or 0; merged[key]['cnt']+=r['cnt'] or 0
     sorted_items=sorted(merged.values(),key=lambda x:(get_group_sort_key(x['item_group']),-x['total']))
 
     thin3=Side(style='thin',color='E0E0E0')
@@ -3867,6 +3870,7 @@ def export_xlsx_monthly():
                 prows = prod_monthly_cache.get((mo, b), [])
                 prod_brand = {}
                 for pr in prows:
+                    if not pr[0]: continue
                     pb = remap_group('', pr[0]) if not pr[0].startswith('[') else remap_group('X', pr[0])
                     if pb != b: continue
                     norm = normalize_item_name(pr[0])
@@ -5469,6 +5473,462 @@ def export_xlsx_promo_store_ranking():
                      mimetype='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')
 
 
+# ══════════════════════════════════════════════════════════════
+# AI 대화 — 유아용품 지식 베이스(검증된 사실만) + 음성 대화
+# ══════════════════════════════════════════════════════════════
+AI_KB_CATEGORIES = ['유모차', '카시트', '식탁의자', '웨건', '아기띠', '보행기', '밸런스바이크', '기타 육아용품', '발달·안전 일반']
+AI_MODEL = os.environ.get('AI_CHAT_MODEL', 'claude-sonnet-4-6')
+
+
+def _kb_db():
+    conn = get_db()
+    conn.execute("""CREATE TABLE IF NOT EXISTS kb_facts(
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        category TEXT DEFAULT '', brand TEXT DEFAULT '', product TEXT DEFAULT '', topic TEXT DEFAULT '',
+        fact TEXT NOT NULL, source_name TEXT DEFAULT '', source_url TEXT DEFAULT '',
+        status TEXT DEFAULT 'pending',      -- verified(확인됨) / pending(검토 대기) / rejected
+        origin TEXT DEFAULT 'manual',       -- manual / upload / web
+        created_at TEXT DEFAULT CURRENT_TIMESTAMP, created_by TEXT DEFAULT '')""")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_kb_status ON kb_facts(status, category)")
+    return conn
+
+
+def _kb_tokens(text):
+    toks = {}
+    for w in re.findall(r'[가-힣A-Za-z0-9]+', (text or '').lower()):
+        if len(w) >= 2 or w in ('t', 'z', 'g', 'e'):   # 모델명 한 글자(예: 시로나 T)
+            toks[w] = max(toks.get(w, 0), len(w))
+            if re.search(r'[가-힣]', w):
+                for i in range(len(w) - 1):
+                    toks.setdefault(w[i:i + 2], 2)
+    return toks
+
+
+_KB_INTENTS = [   # (질문에 나오는 말, 사실의 주제/내용에서 찾을 말)
+    (('몇 살', '몇살', '연령', '나이', '개월', '언제부터', '언제까지'), ('연령', '개월', '나이', '신장·체중')),
+    (('무게', '몇 키로', '몇kg', '가벼', '무거'), ('무게', '중량', 'kg')),
+    (('체중', '몸무게', '키 ', '신장'), ('체중', '몸무게', '신장', 'kg', 'cm')),
+    (('인증', '규격', '안전', 'kc', 'r129', 'r44', '아이사이즈', 'i-size', '법', '의무', '과태료'), ('인증', '규격', '안전', 'kc', 'r129', 'r44', 'i-size', '법', '의무', '과태료')),
+    (('가격', '얼마', '소비자가', '공급'), ('가격', '원')),
+    (('크기', '사이즈', '접', '폴딩', '부피', '치수'), ('크기', '사이즈', '접', '폴딩', '치수', 'cm')),
+    (('세탁', '세척', '관리', '청소'), ('세탁', '세척', '관리', '청소')),
+    (('방향', '회전', '역방향', '정방향', '리어', '포워드', '앞보기', '뒤보기', '앞을 보', '뒤를 보'), ('방향', '회전', '역방향', '정방향', '앞보기', '뒤보기')),
+    (('설치', '고정', '아이소픽스', 'isofix'), ('설치', '고정', 'isofix', '아이소픽스')),
+    (('장점', '특장점', '좋은 점', '좋은점', '강점', '특징'), ('특장점', '장점', '특징')),
+    (('단점', '아쉬운', '약점', '불편', '문제점', '별로'), ('단점', '아쉬운')),
+    (('수납', '바구니', '짐'), ('수납', '바구니')),
+]
+
+
+def _kb_intents(q):
+    ql = (q or '').lower()
+    return [marks for trig, marks in _KB_INTENTS if any(t in ql for t in trig)]
+
+
+def _kb_search(question, limit=10, status='verified', intent_q=None):
+    toks = _kb_tokens(question)
+    if not toks:
+        return []
+    intents = _kb_intents(intent_q if intent_q is not None else question)
+    conn = _kb_db()
+    rows = [dict(r) for r in conn.execute("SELECT * FROM kb_facts WHERE status=?", (status,)).fetchall()]
+    conn.close()
+    scored = []
+    for r in rows:
+        head = f"{r['category']} {r['brand']} {r['product']} {r['topic']}".lower()
+        body = (r['fact'] or '').lower()
+        sc = 0
+        for t, wgt in toks.items():
+            if t in head:
+                sc += wgt * 3
+            if t in body:
+                sc += wgt
+        if sc:
+            tp = (r['topic'] or '').lower()
+            for marks in intents:
+                if any(m in tp for m in marks):
+                    sc += 25
+                elif any(m in body for m in marks):
+                    sc += 6
+            scored.append((sc, r))
+    scored.sort(key=lambda x: -x[0])
+    # 일반어(카시트·유모차·추천 등)만 겹치는 건 관련 없는 정보다 — 브랜드/제품/규격 같은 구체어가 하나라도 맞아야 한다
+    specific = _kb_specific_words(question)
+    if specific:
+        scored = [(sc, r) for sc, r in scored
+                  if any(w in f"{r['category']} {r['brand']} {r['product']} {r['topic']} {r['fact']}".lower() for w in specific)]
+    return [r for _, r in scored[:limit]]
+
+
+_KB_GENERIC = set(AI_KB_CATEGORIES) | {'추천', '제품', '가격', '비교', '차이', '장점', '단점', '뭐야', '알려줘', '어때',
+                                       '어떤', '무엇', '사용', '아기', '아이', '유아', '신생아', '브랜드', '모델', '종류',
+                                       '질문', '설명', '대해', '관련', '정도', '얼마', '몇살', '언제', '어디', '기준',
+                                       '몇 살', '연령', '나이', '개월', '무게', '체중', '몸무게', '인증', '규격', '안전', '크기',
+                                       '사이즈', '세탁', '세척', '관리', '청소', '설치', '고정', '방향', '회전', '가벼',
+                                       '무거', '알려', '말해', '해줘', '어때요', '있어', '되나', '가능', '써요', '쓰나'}
+
+
+def _kb_specific_words(q):
+    out = []
+    for w in re.findall(r'[가-힣A-Za-z0-9]+', (q or '').lower()):
+        stems = [w]                      # 조사를 뗀 형태를 우선한다 (항상 같은 순서로)
+        if len(w) > 3 and w[-2:] in ('에서', '으로', '이랑', '하고', '이야', '인데', '까지', '부터'):
+            stems.insert(0, w[:-2])
+        if len(w) > 2 and w[-1] in '은는이가을를의에도로와과요야죠':
+            stems.insert(0, w[:-1])
+        for st in stems:
+            if (len(st) >= 2 and not re.fullmatch(r'\d+', st)
+                    and not any(g in st and len(st) - len(g) <= 3 for g in _KB_GENERIC)):
+                out.append(st); break
+    return out
+
+
+def _claude_call(system, messages, web_search=0, max_tokens=700, timeout=60):
+    """Claude API 호출. 반환: (텍스트, [출처 url...]) — 키가 없으면 (None, [])"""
+    api_key = os.environ.get('ANTHROPIC_API_KEY', '')
+    if not api_key:
+        return None, []
+    import requests
+    body = {"model": AI_MODEL, "max_tokens": max_tokens, "system": system, "messages": messages}
+    if web_search:
+        body["tools"] = [{"type": "web_search_20250305", "name": "web_search", "max_uses": web_search}]
+    resp = requests.post("https://api.anthropic.com/v1/messages",
+                         headers={"x-api-key": api_key, "anthropic-version": "2023-06-01",
+                                  "content-type": "application/json"}, json=body, timeout=timeout)
+    if resp.status_code != 200:
+        raise RuntimeError(f"AI 응답 오류({resp.status_code}): {resp.text[:200]}")
+    data = resp.json()
+    text, urls = [], []
+    for b in data.get('content', []):
+        if b.get('type') == 'text':
+            text.append(b.get('text', ''))
+        elif b.get('type') == 'web_search_tool_result' and isinstance(b.get('content'), list):
+            for it in b['content']:
+                if it.get('url') and it['url'] not in urls:
+                    urls.append(it['url'])
+    return ''.join(text).strip(), urls
+
+
+_AI_CHAT_SYSTEM = """당신은 유모차·카시트·식탁의자·웨건·아기띠·보행기·밸런스바이크 등 유아용품 전문 상담 AI입니다.
+사용자는 엔픽스(레카로·줄즈·원더폴드·카오스·ABC디자인·타프토이즈 유통) 영업 담당자이며 운전 중에 음성으로 질문합니다.
+
+[절대 규칙 — 사실만]
+1. 아래 <확인된 지식>에 있는 내용은 '확인된 자료'입니다. 그 범위 안에서 우선 답하세요.
+2. 지식에 없는 내용은 추측하거나 기억에 의존해 수치·규격·가격·출시연도를 지어내지 마세요. 웹 검색이 켜져 있으면 검색해서 근거가 확인된 것만 말하고, 검색이 꺼져 있거나 확인되지 않으면 "확인된 정보가 없습니다"라고 말하세요.
+3. 확인된 자료 기준인지, 웹 검색 결과인지, 일반적으로 알려진 내용인지 한마디로 구분해 알려주세요. 서로 다른 자료가 충돌하면 충돌한다고 말하세요.
+4. 안전 규격·법규·사용 연령/체중 기준은 특히 보수적으로, 제조사 공식 자료 확인을 권하세요.
+
+[말하기 방식 — 음성으로 읽힙니다]
+- 한국어 구어체로 2~4문장, 핵심부터. 마크다운·목록·특수기호·이모지 금지.
+- 숫자와 단위는 읽기 쉽게 풀어서 쓰세요.
+- 더 자세히 말해 달라고 하면 그때 길게 설명하세요."""
+
+
+def _kb_heads():
+    conn = _kb_db()
+    rows = conn.execute("SELECT DISTINCT brand, product FROM kb_facts WHERE status='verified'").fetchall()
+    conn.close()
+    return [f"{r[0]} {r[1]}".lower() for r in rows]
+
+
+def _kb_free_answer(q, d):
+    """저장된 '확인됨' 지식만으로 답한다 — AI 호출 없음(0원). 이어서 묻는 질문은 직전 질문의 대상을 이어받는다."""
+    skip = int(d.get('skip') or 0)
+    hist = [h for h in (d.get('history') or []) if h.get('role') == 'user' and h.get('content')]
+    heads = _kb_heads()
+    def _ents(text):
+        return [w for w in _kb_specific_words(text) if any(w in h for h in heads)]
+    ents = _ents(q)
+    ctx = q
+    if not ents and hist:       # "접은 크기는?"처럼 대상이 생략된 질문 → 직전 질문의 대상을 이어받는다
+        ents = _ents(hist[-1]['content'])
+        if ents:
+            ctx = hist[-1]['content'] + ' ' + q
+    # 에어2·W5처럼 숫자가 붙은 모델명을 물었는데 저장된 제품에 없으면, 비슷한 다른 제품으로 답하지 않는다
+    unknown_model = [w for w in _kb_specific_words(q) if re.search(r'\d', w) and not re.match(r'^(r|ece|un|en)\d', w)
+                     and not any(w in h for h in heads)]
+    # 브랜드 바로 뒤에 저장되지 않은 이름(예: '레카로 제논')이 오면 같은 브랜드의 다른 제품으로 답하지 않는다
+    words = re.findall(r'[가-힣A-Za-z0-9.]+', q.lower())
+    conn = _kb_db()
+    corpus = ' '.join(f"{r[0]} {r[1]} {r[2]}" for r in conn.execute(
+        "SELECT topic, fact, product FROM kb_facts WHERE status='verified'").fetchall()).lower()
+    brands = {r[0].lower() for r in conn.execute("SELECT DISTINCT brand FROM kb_facts WHERE status='verified' AND brand!=''").fetchall()}
+    conn.close()
+    for i, w in enumerate(words[:-1]):
+        w0 = w.rstrip('은는이가을를의에도')
+        if w0 in brands:
+            nw = words[i + 1]
+            nstems = {nw, nw.rstrip('은는이가을를의에도')}
+            if (len(nw) >= 2 and not any(n in _KB_GENERIC or any(g in n and len(n) - len(g) <= 3 for g in _KB_GENERIC) for n in nstems)
+                    and not any(n in corpus for n in nstems) and not _kb_intents(nw)):
+                unknown_model = unknown_model or [nw]
+    if not unknown_model and not ents:
+        # 브랜드·제품이 저장돼 있지 않은 이름(예: 에르고베이비)을 물으면 비슷한 다른 제품으로 답하지 않는다
+        unknown_model = [w for w in _kb_specific_words(q)
+                         if (len(w) >= 4 or re.search(r'[a-z]', w)) and w not in corpus and not _kb_intents(w)][:1]
+    if unknown_model:
+        facts = []
+    else:
+        facts = _kb_search(ctx, limit=60, intent_q=q)
+        if ents:   # 제품명이 가장 많이 맞는 지식만 남긴다
+            def _hit(f):
+                h = f"{f['brand']} {f['product']}".lower()
+                return sum(1 for w in ents if w in h)
+            best = max((_hit(f) for f in facts), default=0)
+            if best:
+                facts = [f for f in facts if _hit(f) == best]
+    # 무게·연령처럼 묻는 항목이 정해져 있으면 그 항목만, 같은 제품에 한해 답한다
+    intents = _kb_intents(q)
+    if intents and facts:
+        top = facts[0]
+        def _hit(f):
+            tp = (f['topic'] or '').lower()
+            return any(m_ in tp for marks in intents for m_ in marks)
+        if _hit(top):
+            prod_named = any(w in (f['product'] or '').lower() for f in facts for w in ents)
+            if prod_named:    # 제품을 지정해서 물었으면 그 제품의 해당 항목만
+                facts = [f for f in facts if (f['brand'], f['product']) == (top['brand'], top['product']) and _hit(f)]
+            else:       # "웨건 무게"처럼 분류만 물었으면 여러 제품의 해당 항목을 함께
+                facts = [f for f in facts if _hit(f)]
+    page = facts[skip:skip + 3]
+    if not page:
+        conn = _kb_db()
+        conn.execute("""CREATE TABLE IF NOT EXISTS kb_unanswered(
+            id INTEGER PRIMARY KEY AUTOINCREMENT, question TEXT, asked_at TEXT DEFAULT CURRENT_TIMESTAMP, who TEXT DEFAULT '')""")
+        if not skip:
+            conn.execute("INSERT INTO kb_unanswered(question, who) VALUES(?,?)", (q[:200], session.get('user', {}).get('name', '')))
+            conn.commit()
+        conn.close()
+        msg = ('더 이상 저장된 정보가 없습니다.' if skip else
+               '저장된 확인 정보가 없습니다. 이 질문은 수집 목록에 기록해 둘게요.')
+        return jsonify({'ok': True, 'answer': msg, 'sources': [], 'kb_ids': [], 'mode': 'free', 'more': False})
+    parts = []
+    for f in page:
+        who = ' '.join(x for x in (f['brand'], f['product']) if x)
+        head = (who + ' ' if who else '') + (f['topic'] + '. ' if f['topic'] else '')
+        parts.append(head + f['fact'].rstrip('.') + '.')
+    src = [f['source_url'] for f in page if f['source_url']]
+    srcn = [f['source_name'] for f in page if f['source_name']]
+    answer = ' '.join(parts) + (f" 출처는 {srcn[0]}입니다." if srcn else '')
+    return jsonify({'ok': True, 'answer': answer, 'sources': src, 'kb_ids': [f['id'] for f in page],
+                    'mode': 'free', 'more': len(facts) > skip + 3})
+
+
+@app.route("/api/ai-chat/unanswered")
+@login_required
+def api_ai_unanswered():
+    conn = _kb_db()
+    conn.execute("""CREATE TABLE IF NOT EXISTS kb_unanswered(
+        id INTEGER PRIMARY KEY AUTOINCREMENT, question TEXT, asked_at TEXT DEFAULT CURRENT_TIMESTAMP, who TEXT DEFAULT '')""")
+    rows = [dict(r) for r in conn.execute(
+        "SELECT question, COUNT(*) n, MAX(asked_at) last FROM kb_unanswered GROUP BY question ORDER BY n DESC, last DESC LIMIT 100").fetchall()]
+    conn.close()
+    return jsonify({'ok': True, 'rows': rows})
+
+
+@app.route("/api/ai-chat/ask", methods=["POST"])
+@login_required
+def api_ai_chat_ask():
+    d = request.json or {}
+    q = (d.get('question') or '').strip()
+    if not q:
+        return jsonify({'ok': False, 'msg': '질문이 비어 있습니다'}), 400
+    use_web = bool(d.get('use_web'))
+    if not d.get('use_ai'):      # 기본: AI 호출 없이 저장된 확인 지식만으로 답한다 (비용 0원)
+        return _kb_free_answer(q, d)
+    hist = [h for h in (d.get('history') or [])[-8:] if h.get('role') in ('user', 'assistant') and h.get('content')]
+    ctx_q = q + ' ' + ' '.join(h['content'] for h in hist[-2:] if h['role'] == 'user')
+    facts = _kb_search(ctx_q, limit=10)
+    kb_text = '\n'.join(
+        f"- [{f['category']}{' · ' + f['brand'] if f['brand'] else ''}{' ' + f['product'] if f['product'] else ''}] "
+        f"{f['fact']} (출처: {f['source_name'] or f['source_url'] or '직접 입력'})" for f in facts) or '(관련된 확인된 지식 없음)'
+    system = _AI_CHAT_SYSTEM + f"\n\n<확인된 지식>\n{kb_text}\n</확인된 지식>\n웹 검색: {'켜짐' if use_web else '꺼짐'}"
+    msgs = [{'role': h['role'], 'content': h['content']} for h in hist] + [{'role': 'user', 'content': q}]
+    try:
+        text, urls = _claude_call(system, msgs, web_search=(3 if use_web else 0), max_tokens=600)
+    except Exception as e:
+        return jsonify({'ok': False, 'msg': f'AI 호출에 실패했습니다: {e}'}), 502
+    if text is None:   # API 키가 없으면 저장된 확인 지식만 그대로 읽어준다
+        if facts:
+            text = '확인된 자료에서 찾은 내용입니다. ' + ' '.join(f['fact'] for f in facts[:3])
+        else:
+            text = '확인된 정보가 없습니다. 지식 관리에서 자료를 추가해 주세요.'
+        return jsonify({'ok': True, 'answer': text, 'sources': [], 'kb_ids': [f['id'] for f in facts[:3]],
+                        'mode': 'kb_only'})
+    return jsonify({'ok': True, 'answer': text, 'sources': urls, 'kb_ids': [f['id'] for f in facts], 'mode': 'ai'})
+
+
+@app.route("/api/ai-chat/kb")
+@login_required
+def api_ai_kb_list():
+    status = request.args.get('status', '').strip()
+    cat = request.args.get('category', '').strip()
+    kw = request.args.get('q', '').strip()
+    conn = _kb_db()
+    q, params = "SELECT * FROM kb_facts WHERE 1=1", []
+    if status: q += " AND status=?"; params.append(status)
+    if cat: q += " AND category=?"; params.append(cat)
+    if kw: q += " AND (fact LIKE ? OR brand LIKE ? OR product LIKE ? OR topic LIKE ?)"; params += [f'%{kw}%'] * 4
+    q += " ORDER BY id DESC LIMIT 300"
+    rows = [dict(r) for r in conn.execute(q, params).fetchall()]
+    stat = {r[0]: r[1] for r in conn.execute("SELECT status, COUNT(*) FROM kb_facts GROUP BY status").fetchall()}
+    cover = {r[0] or '(미분류)': r[1] for r in conn.execute("SELECT category, COUNT(*) FROM kb_facts WHERE status='verified' GROUP BY category").fetchall()}
+    conn.close()
+    return jsonify({'ok': True, 'rows': rows, 'stat': stat, 'cover': cover, 'categories': AI_KB_CATEGORIES,
+                    'has_key': bool(os.environ.get('ANTHROPIC_API_KEY'))})
+
+
+@app.route("/api/ai-chat/kb", methods=["POST"])
+@login_required
+def api_ai_kb_add():
+    d = request.json or {}
+    fact = (d.get('fact') or '').strip()
+    if len(fact) < 5:
+        return jsonify({'ok': False, 'msg': '내용을 입력해주세요'}), 400
+    conn = _kb_db()
+    conn.execute("""INSERT INTO kb_facts(category,brand,product,topic,fact,source_name,source_url,status,origin,created_by)
+                    VALUES(?,?,?,?,?,?,?,?,?,?)""",
+                 ((d.get('category') or '').strip(), (d.get('brand') or '').strip(), (d.get('product') or '').strip(),
+                  (d.get('topic') or '').strip(), fact, (d.get('source_name') or '').strip(),
+                  (d.get('source_url') or '').strip(), 'verified', 'manual', session.get('user', {}).get('name', '')))
+    conn.commit(); conn.close()
+    return jsonify({'ok': True})
+
+
+@app.route("/api/ai-chat/kb/<int:fid>", methods=["PUT", "DELETE"])
+@login_required
+def api_ai_kb_edit(fid):
+    conn = _kb_db()
+    if request.method == 'DELETE':
+        conn.execute("DELETE FROM kb_facts WHERE id=?", (fid,))
+    else:
+        st = (request.json or {}).get('status')
+        if st not in ('verified', 'pending', 'rejected'):
+            conn.close(); return jsonify({'ok': False, 'msg': '상태값 오류'}), 400
+        conn.execute("UPDATE kb_facts SET status=? WHERE id=?", (st, fid))
+    conn.commit(); conn.close()
+    return jsonify({'ok': True})
+
+
+@app.route("/api/ai-chat/kb/bulk-status", methods=["POST"])
+@login_required
+def api_ai_kb_bulk_status():
+    d = request.json or {}
+    ids = [int(i) for i in (d.get('ids') or []) if str(i).isdigit()]
+    st = d.get('status')
+    if not ids or st not in ('verified', 'rejected'):
+        return jsonify({'ok': False, 'msg': '대상이 없습니다'}), 400
+    conn = _kb_db()
+    conn.execute(f"UPDATE kb_facts SET status=? WHERE id IN ({','.join('?' * len(ids))})", [st] + ids)
+    conn.commit(); conn.close()
+    return jsonify({'ok': True, 'count': len(ids)})
+
+
+@app.route("/api/ai-chat/kb/upload", methods=["POST"])
+@login_required
+def api_ai_kb_upload():
+    """내가 가진 자료(엑셀/CSV: 구분·브랜드·제품·주제·내용·출처·출처URL 열)를 확인된 지식으로 한 번에 등록."""
+    f = request.files.get('file')
+    if not f:
+        return jsonify({'ok': False, 'msg': '파일이 없습니다'}), 400
+    rows = []
+    name = (f.filename or '').lower()
+    if name.endswith('.csv') or name.endswith('.txt'):
+        import csv
+        txt = f.read().decode('utf-8-sig', errors='ignore')
+        rows = [r for r in csv.reader(io.StringIO(txt))]
+    else:
+        wb = openpyxl.load_workbook(f, data_only=True)
+        for ws in wb:
+            rows += [list(r) for r in ws.iter_rows(values_only=True)]
+    if not rows:
+        return jsonify({'ok': False, 'msg': '내용이 없습니다'}), 400
+    head = [str(c or '').strip() for c in rows[0]]
+    def col(*names):
+        for n in names:
+            if n in head: return head.index(n)
+        return None
+    ci = dict(category=col('구분', '카테고리'), brand=col('브랜드'), product=col('제품', '제품명'),
+              topic=col('주제'), fact=col('내용', '사실', '정보'), source_name=col('출처'), source_url=col('출처URL', 'URL', '링크'),
+              status=col('상태'))
+    if ci['fact'] is None:   # 머리글이 없으면 한 줄 = 한 가지 사실
+        ci = dict(category=None, brand=None, product=None, topic=None, fact=0, source_name=None, source_url=None, status=None)
+        data_rows = rows
+    else:
+        data_rows = rows[1:]
+    conn = _kb_db(); n = 0
+    for r in data_rows:
+        g = lambda k: (str(r[ci[k]]).strip() if ci[k] is not None and ci[k] < len(r) and r[ci[k]] is not None else '')
+        fact = g('fact')
+        if len(fact) < 5:
+            continue
+        if conn.execute("SELECT 1 FROM kb_facts WHERE fact=?", (fact,)).fetchone():
+            continue    # 같은 파일을 다시 올려도 중복 등록되지 않는다
+        st = 'pending' if g('status') in ('검토대기', '검토 대기', 'pending') else 'verified'
+        conn.execute("""INSERT INTO kb_facts(category,brand,product,topic,fact,source_name,source_url,status,origin,created_by)
+                        VALUES(?,?,?,?,?,?,?,?,'upload',?)""",
+                     (g('category'), g('brand'), g('product'), g('topic'), fact, g('source_name'), g('source_url'), st,
+                      session.get('user', {}).get('name', '')))
+        n += 1
+    conn.commit(); conn.close()
+    return jsonify({'ok': True, 'count': n})
+
+
+_KB_COLLECT_SYSTEM = """당신은 유아용품 팩트 수집가입니다. 웹 검색으로 주제에 대한 '검증 가능한 사실'만 수집합니다.
+규칙:
+- 제조사 공식 사이트·공식 매뉴얼, 정부/공공기관(국토교통부, 한국교통안전공단, 한국소비자원, 국가기술표준원 KC), 국제 규격(UN R129, FMVSS 등) 자료를 우선합니다. 블로그·커뮤니티 후기·쇼핑몰 광고 문구는 사실의 근거로 쓰지 마세요.
+- 각 사실은 수치·규격·연령/체중 기준·구조·법규처럼 객관적으로 확인되는 것만. 의견, 홍보 문구, 추측은 제외.
+- 서로 다른 출처가 충돌하면 해당 사실은 제외합니다.
+- 반드시 출처 URL이 있는 사실만 포함합니다.
+- 출력은 JSON 배열만. 각 원소: {"category":"","brand":"","product":"","topic":"","fact":"한두 문장","source_name":"출처 기관/사이트명","source_url":"https://..."}
+- 확실한 것이 없으면 빈 배열 []."""
+
+
+def _kb_collect_topic(topic, who=''):
+    import json as _json
+    text, _ = _claude_call(_KB_COLLECT_SYSTEM, [{'role': 'user', 'content': f'주제: {topic}\n최대 8개의 사실을 수집하세요.'}],
+                           web_search=5, max_tokens=2500, timeout=120)
+    if text is None:
+        return None
+    i, j = text.find('['), text.rfind(']')
+    if i < 0 or j < i:
+        return 0
+    try:
+        items = _json.loads(text[i:j + 1])
+    except Exception:
+        return 0
+    conn = _kb_db(); n = 0
+    for it in items:
+        fact, url = (it.get('fact') or '').strip(), (it.get('source_url') or '').strip()
+        if len(fact) < 8 or not url.startswith('http'):
+            continue
+        if conn.execute("SELECT 1 FROM kb_facts WHERE fact=?", (fact,)).fetchone():
+            continue
+        conn.execute("""INSERT INTO kb_facts(category,brand,product,topic,fact,source_name,source_url,status,origin,created_by)
+                        VALUES(?,?,?,?,?,?,?,'pending','web',?)""",
+                     ((it.get('category') or '').strip(), (it.get('brand') or '').strip(), (it.get('product') or '').strip(),
+                      (it.get('topic') or topic).strip(), fact, (it.get('source_name') or '').strip(), url, who))
+        n += 1
+    conn.commit(); conn.close()
+    return n
+
+
+@app.route("/api/ai-chat/kb/collect", methods=["POST"])
+@login_required
+def api_ai_kb_collect():
+    """웹에서 주제별 사실을 수집 → '검토 대기'로 저장(출처 URL 필수). 사람이 승인해야 대화에 사용된다."""
+    topic = ((request.json or {}).get('topic') or '').strip()
+    if not topic:
+        return jsonify({'ok': False, 'msg': '수집할 주제를 입력해주세요'}), 400
+    try:
+        n = _kb_collect_topic(topic, session.get('user', {}).get('name', ''))
+    except Exception as e:
+        return jsonify({'ok': False, 'msg': f'수집에 실패했습니다: {e}'}), 502
+    if n is None:
+        return jsonify({'ok': False, 'msg': 'ANTHROPIC_API_KEY가 설정되어 있지 않아 웹 수집을 할 수 없습니다'}), 400
+    return jsonify({'ok': True, 'count': n})
+
+
 @app.route("/api/export/xlsx/promo-events-overview")
 @login_required
 def export_xlsx_promo_events_overview():
@@ -6663,6 +7123,7 @@ def export_xlsx_weekly():
         brand_products[b] = sort_product_labels(b, brand_products[b])
 
     def match_brand_product_wk(brand, item_name):
+        item_name = item_name or ''
         if is_product_excluded(brand, item_name): return None  # 수정2
         if brand == '타프토이즈':
             return '전체'
