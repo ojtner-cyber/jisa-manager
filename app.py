@@ -27,6 +27,34 @@ try:
 except Exception:
     pass
 
+_BDR_CACHE = {}
+def _hair_border(left, right, top, bottom):
+    """테두리 객체를 재사용해 메모리·속도를 줄인다."""
+    k = (bool(left), bool(right), bool(top), bool(bottom))
+    if k not in _BDR_CACHE:
+        d = Side(style='hair', color='808080')
+        _BDR_CACHE[k] = Border(left=d if k[0] else None, right=d if k[1] else None,
+                               top=d if k[2] else None, bottom=d if k[3] else None)
+    return _BDR_CACHE[k]
+
+_STY_CACHE = {}
+def _cached_fill(h):
+    k = ('f', h)
+    if k not in _STY_CACHE: _STY_CACHE[k] = PatternFill(start_color=h, end_color=h, fill_type="solid")
+    return _STY_CACHE[k]
+def _cached_font(h, b=False, s=10):
+    k = ('t', h, b, s)
+    if k not in _STY_CACHE: _STY_CACHE[k] = Font(color=h, bold=b, size=s)
+    return _STY_CACHE[k]
+
+def _best_channels(conn):
+    """매장별 최다 채널 — 상관 서브쿼리(매장 수 x 전체 행 스캔) 대신 한 번에 집계."""
+    best = {}
+    for r in conn.execute("SELECT real_seller, channel, COUNT(*) FROM sales_data WHERE real_seller!='' GROUP BY real_seller, channel").fetchall():
+        if r[0] not in best or r[2] > best[r[0]][1]:
+            best[r[0]] = (r[1], r[2])
+    return {k: (v[0] or '오프라인') for k, v in best.items()}
+
 app = Flask(__name__)
 app.secret_key = os.environ.get("SECRET_KEY", "enfix-manager-secret-2025")
 
@@ -120,6 +148,11 @@ def init_db():
         trade_code TEXT DEFAULT '',
         category TEXT DEFAULT '',
         created_at TEXT DEFAULT CURRENT_TIMESTAMP)""")
+    try:
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_sales_seller_date ON sales_data(real_seller, sale_date)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_sales_date ON sales_data(sale_date)")
+    except Exception as _ie:
+        print('[index] 건너뜀:', _ie)
     conn.execute("""CREATE TABLE IF NOT EXISTS sellers (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         name TEXT UNIQUE NOT NULL,
@@ -3470,11 +3503,7 @@ def export_xlsx_monthly():
 
     # 매장별 채널(오프라인/백화점) — 백화점(서양네트웍스/가이아코퍼레이션)은 기타 다음 맨 아래 배치
     seller_channel_m = {}
-    for r in conn.execute("""
-        SELECT real_seller, (SELECT channel FROM sales_data sd2 WHERE sd2.real_seller=sd1.real_seller
-               GROUP BY channel ORDER BY COUNT(*) DESC LIMIT 1) ch
-        FROM sales_data sd1 WHERE real_seller!='' GROUP BY real_seller""").fetchall():
-        seller_channel_m[r[0]] = r[1] or '오프라인'
+    seller_channel_m.update(_best_channels(conn))
 
     def sort_key_m(s):
         if seller_channel_m.get(s, '') == '백화점':
@@ -3515,8 +3544,8 @@ def export_xlsx_monthly():
     FONT_BLACK  = "000000"
     FONT_GRAY   = "595959"
 
-    def mf(h):  return PatternFill(start_color=h,end_color=h,fill_type="solid")
-    def mft(h,bold=False,sz=10): return Font(color=h,bold=bold,size=sz)
+    mf = _cached_fill
+    def mft(h,bold=False,sz=10): return _cached_font(h,bold,sz)
     thin_bdr = Side(style='thin', color=BORDER_CLR)
     no_bdr   = Side(style=None)
     bdr_left  = Border(left=thin_bdr,right=thin_bdr,top=thin_bdr,bottom=thin_bdr)  # 매장정보 열
@@ -3561,7 +3590,14 @@ def export_xlsx_monthly():
         if b == '타프토이즈': continue
         brand_products[b] = sort_product_labels(b, brand_products[b])
 
+    _match_memo = {}
     def match_brand_product(brand, item_name):
+        _k = (brand, item_name)
+        if _k not in _match_memo:
+            _match_memo[_k] = _match_brand_product_raw(brand, item_name)
+        return _match_memo[_k]
+
+    def _match_brand_product_raw(brand, item_name):
         item_name = item_name or ''
         if is_product_excluded(brand, item_name): return None  # 수정2
         if brand == '타프토이즈':
@@ -3573,6 +3609,24 @@ def export_xlsx_monthly():
             if label in item_name:
                 return label
         return None
+
+    # 매장×월×브랜드×제품 값 — 금액/수량을 한 번에 계산하고, 값이 하나도 없는 제품 열은 빼서 파일 크기를 줄인다
+    prod_idx_all = {'total': {}, 'qty': {}}
+    for r in data_rows:
+        b = remap_group(r[2], r[3])
+        if not b or b == '기타': continue
+        pl = match_brand_product(b, r[3])
+        if not pl: continue
+        key = (r[0], r[1], b, pl)
+        prod_idx_all['total'][key] = prod_idx_all['total'].get(key, 0) + (r[4] or 0)
+        prod_idx_all['qty'][key]   = prod_idx_all['qty'].get(key, 0) + (r[5] or 0)
+    _used = {(k[2], k[3]) for d in prod_idx_all.values() for k, v in d.items() if v}
+    for _b in list(brand_products):
+        brand_products[_b] = [l for l in brand_products[_b] if (_b, l) in _used]
+    _cols_m = 4 + len(months) * (sum(len(v)+1 for v in brand_products.values() if v) + 1)
+    if _cols_m > 16000:
+        return ("엑셀 열 개수 한도(16,384)를 넘습니다. 월 또는 매장을 선택한 뒤 다시 내려받아 주세요.",
+                400, {'Content-Type': 'text/plain; charset=utf-8'})
 
     def build_sheet(wb_ref, title, field):
         """금액 또는 수량 시트 생성 — 브랜드 아래 제품별 서브컬럼 + 업체구분 소계 + 하단 총합계"""
@@ -3587,6 +3641,7 @@ def export_xlsx_monthly():
         active_brands = [b for b in brands if b in brand_widths]
         month_width = sum(brand_widths.values()) + 1  # +1 = 월 총합계
         total_cols = col_start - 1 + len(months) * month_width
+        _compact = (len(sellers_list) + 15) * total_cols > 120000  # 칸이 아주 많으면 0값 칸·점선 테두리를 생략해 파일 크기 축소
 
         ws.column_dimensions['A'].width = 2.5
 
@@ -3656,14 +3711,7 @@ def export_xlsx_monthly():
             return '기타'
 
         # 매장별 (월,브랜드,제품)별 값 인덱스 (item_name 기준 매칭)
-        prod_idx = {}  # {(seller, month, brand, product_label): val}
-        for r in data_rows:
-            b = remap_group(r[2], r[3])
-            if not b or b == '기타': continue
-            pl = match_brand_product(b, r[3])
-            if not pl: continue
-            key = (r[0], r[1], b, pl)
-            prod_idx[key] = prod_idx.get(key, 0) + (r[4] if field=='total' else r[5])
+        prod_idx = prod_idx_all[field]  # {(seller, month, brand, product_label): val}
 
         # 데이터 행 — 업체구분별로 묶어서 순회, 그룹 바뀔 때 소계 삽입 (수정3)
         ri = 6
@@ -3685,6 +3733,7 @@ def export_xlsx_monthly():
                     b_grp_total = 0
                     for pi, plabel in enumerate(brand_products[b]):
                         pv = sum(prod_idx.get((s, mo, b, plabel), 0) for s in grp_seller_list)
+                        if _compact and not pv: continue
                         c2 = ws.cell(row=ri, column=col2+pi, value=pv if pv else 0)
                         c2.fill = HDR_BG2; c2.font = mft(FONT_BLACK, False, 8); c2.alignment = right
                         if field=='total': c2.number_format = num_fmt
@@ -3724,6 +3773,7 @@ def export_xlsx_monthly():
                     b_total = 0
                     for pi, plabel in enumerate(brand_products[b]):
                         val = prod_idx.get((s, mo, b, plabel), 0)
+                        if _compact and not val: continue
                         c = ws.cell(row=ri, column=col2+pi, value=val if val else 0)
                         c.font = mft(FONT_BLACK, False, 8); c.alignment = right
                         if field=='total': c.number_format = num_fmt
@@ -3757,6 +3807,7 @@ def export_xlsx_monthly():
                 b_grand = 0
                 for pi, plabel in enumerate(brand_products[b]):
                     pv = sum(prod_idx.get((s, mo, b, plabel), 0) for s in sellers_list)
+                    if _compact and not pv: continue
                     c2 = ws.cell(row=tot_row, column=col2+pi, value=pv if pv else 0)
                     c2.fill = HDR_BG2; c2.font = mft(FONT_BLACK, True, 8); c2.alignment = right
                     if field=='total': c2.number_format = num_fmt
@@ -3774,14 +3825,14 @@ def export_xlsx_monthly():
 
         # 수정6: 안쪽 점선(hair) 테두리 전체 데이터 영역에 적용
         last_col = col_start + len(months)*month_width - 1
-        for r_ in range(3, tot_row+1):
+        for r_ in range(3, (tot_row+1) if not _compact else 3):
             for c_ in range(2, last_col+1):
                 cell = ws.cell(row=r_, column=c_)
                 left_s  = dotted if c_ > 2 else None
                 right_s = dotted if c_ < last_col else None
                 top_s   = dotted if r_ > 3 else None
                 bottom_s= dotted if r_ < tot_row else None
-                cell.border = Border(left=left_s, right=right_s, top=top_s, bottom=bottom_s)
+                cell.border = _hair_border(left_s, right_s, top_s, bottom_s)
 
         ws.freeze_panes = get_column_letter(col_start) + '6'
         return ws
@@ -3802,23 +3853,24 @@ def export_xlsx_monthly():
     # 제품별 상세(월별) 데이터 미리 추출 (conn 닫기 전)
     prod_monthly_cache = {}
     for mo in months:
+        # 같은 월 조회 결과는 브랜드와 무관하므로 월마다 한 번만 조회해서 재사용한다
+        if seller:
+            prows = conn.execute("""
+                SELECT item_name, SUM(quantity) qty, SUM(total) total
+                FROM sales_data
+                WHERE sale_date LIKE ? AND item_group NOT IN ('','NULL')
+                  AND real_seller=?
+                GROUP BY item_name
+            """, (f"{year}-{str(mo).zfill(2)}%", seller)).fetchall()
+        else:
+            prows = conn.execute("""
+                SELECT item_name, SUM(quantity) qty, SUM(total) total
+                FROM sales_data
+                WHERE sale_date LIKE ? AND item_group NOT IN ('','NULL') AND real_seller!=''
+                GROUP BY item_name
+            """, (f"{year}-{str(mo).zfill(2)}%",)).fetchall()
         for b in BRAND_ORDER:
             if b == '타프토이즈': continue
-            if seller:
-                prows = conn.execute("""
-                    SELECT item_name, SUM(quantity) qty, SUM(total) total
-                    FROM sales_data
-                    WHERE sale_date LIKE ? AND item_group NOT IN ('','NULL')
-                      AND real_seller=?
-                    GROUP BY item_name
-                """, (f"{year}-{str(mo).zfill(2)}%", seller)).fetchall()
-            else:
-                prows = conn.execute("""
-                    SELECT item_name, SUM(quantity) qty, SUM(total) total
-                    FROM sales_data
-                    WHERE sale_date LIKE ? AND item_group NOT IN ('','NULL') AND real_seller!=''
-                    GROUP BY item_name
-                """, (f"{year}-{str(mo).zfill(2)}%",)).fetchall()
             prod_monthly_cache[(mo, b)] = prows
 
     merged={}
@@ -3948,8 +4000,12 @@ def export_xlsx_monthly():
         ws4.column_dimensions[get_column_letter(ci)].width=ww
 
     # 기초 데이터 — 업로드하신 원본 엑셀을 그대로 시트로 재현 (못 나오는 달은 원인과 함께 안내)
-    raw_sheet_names, _raw_info = _restore_raw_data_sheets(
-        wb, conn, year, [f"{year}-{month.zfill(2)}"] if month else None, seller)
+    try:
+        raw_sheet_names, _raw_info = _restore_raw_data_sheets(
+            wb, conn, year, [f"{year}-{month.zfill(2)}"] if month else None, seller)
+    except Exception as _re:
+        app.logger.error("기초데이터 복원 실패: %r", _re)
+        raw_sheet_names = []
 
     conn.close()
 
@@ -7089,12 +7145,7 @@ def export_xlsx_weekly():
     sellers_list = [r[0] for r in sellers_raw]
 
     # 매장별 채널(오프라인/백화점) 조회 — 서양네트웍스/가이아코퍼레이션은 맨 아래 배치
-    seller_channel = {}
-    for r in conn.execute("""
-        SELECT real_seller, (SELECT channel FROM sales_data sd2 WHERE sd2.real_seller=sd1.real_seller
-               GROUP BY channel ORDER BY COUNT(*) DESC LIMIT 1) ch
-        FROM sales_data sd1 WHERE real_seller!='' GROUP BY real_seller""").fetchall():
-        seller_channel[r[0]] = r[1] or '오프라인'
+    seller_channel = _best_channels(conn)
 
     def bk(nm):
         nm=(nm or '').lower()
@@ -7181,6 +7232,15 @@ def export_xlsx_weekly():
         prod_idx_wk[key]['total'] += r[3] or 0
         prod_idx_wk[key]['qty']   += r[4] or 0
 
+    # 값이 하나도 없는 제품 열은 빼서 파일 크기를 줄인다
+    _used_wk = {(k[1], k[3]) for k, v in prod_idx_wk.items() if v['total'] or v['qty']}
+    for _b in list(brand_products):
+        brand_products[_b] = [l for l in brand_products[_b] if (_b, l) in _used_wk]
+    _cols_w = 4 + len(weeks) * (sum(len(v)+1 for v in brand_products.values() if v) + 1)
+    if _cols_w > 16000:
+        return ("엑셀 열 개수 한도(16,384)를 넘습니다. 월 또는 기간(주)을 좁혀서 다시 내려받아 주세요.",
+                400, {'Content-Type': 'text/plain; charset=utf-8'})
+
     # ── idx: {(wk, brand, seller): {total, qty}} — 매장별 브랜드별 주차별 집계 ──
     idx_seller = {}  # (wk, brand, seller) → {total, qty}
     for r in raw:
@@ -7228,8 +7288,8 @@ def export_xlsx_weekly():
     right      = Alignment(horizontal="right",vertical="center")
     left       = Alignment(horizontal="left",vertical="center")
     num_fmt    = '#,##0'
-    mf  = lambda h: PatternFill(start_color=h,end_color=h,fill_type="solid")
-    mft = lambda h,b=False,s=10: Font(color=h,bold=b,size=s)
+    mf  = _cached_fill
+    mft = _cached_font
 
     wb  = openpyxl.Workbook()
     col_start = 5  # A=여백, B=업체구분, C=거래처명, D=실적용, E부터 데이터
@@ -7245,6 +7305,7 @@ def export_xlsx_weekly():
         active_brands = [b for b in brands if b in brand_widths]
         week_width = sum(brand_widths.values()) + 1  # +1 = 주 총합계
         total_cols = col_start - 1 + len(weeks) * week_width
+        _compact = (len(sellers_list) + 15) * total_cols > 120000  # 칸이 아주 많으면 0값 칸·점선 테두리를 생략해 파일 크기 축소
 
         ws.column_dimensions['A'].width = 2.5
 
@@ -7316,6 +7377,7 @@ def export_xlsx_weekly():
                     b_grp_total = 0
                     for pi, plabel in enumerate(brand_products[b]):
                         pv = sum(prod_idx_wk.get((wk, b, s, plabel), {}).get(field, 0) for s in grp_seller_list)
+                        if _compact and not pv: continue
                         c2 = ws.cell(row=ri, column=col2+pi, value=pv if pv else 0)
                         c2.fill = HDR_BG2; c2.font = mft(FONT_BLACK, False, 8); c2.alignment = right
                         if field=='total': c2.number_format = num_fmt
@@ -7358,6 +7420,7 @@ def export_xlsx_weekly():
                     b_total = 0
                     for pi, plabel in enumerate(brand_products[b]):
                         val = prod_idx_wk.get((wk, b, s, plabel), {}).get(field, 0)
+                        if _compact and not val: continue
                         c = ws.cell(row=ri, column=col2+pi, value=val if val else 0)
                         c.font = mft(FONT_BLACK, False, 8); c.alignment = right
                         if field=='total': c.number_format = num_fmt
@@ -7392,6 +7455,7 @@ def export_xlsx_weekly():
                 b_grand = 0
                 for pi, plabel in enumerate(brand_products[b]):
                     pv = sum(prod_idx_wk.get((wk, b, s, plabel), {}).get(field, 0) for s in sellers_list)
+                    if _compact and not pv: continue
                     c2 = ws.cell(row=tot_row, column=col2+pi, value=pv if pv else 0)
                     c2.fill = HDR_BG2; c2.font = mft(FONT_BLACK, True, 8); c2.alignment = right
                     if field=='total': c2.number_format = num_fmt
@@ -7409,14 +7473,14 @@ def export_xlsx_weekly():
 
         # 수정6: 안쪽 점선(hair) 테두리
         last_col = col_start + len(weeks)*week_width - 1
-        for r_ in range(3, tot_row+1):
+        for r_ in range(3, (tot_row+1) if not _compact else 3):
             for c_ in range(2, last_col+1):
                 cell = ws.cell(row=r_, column=c_)
                 left_s  = dotted if c_ > 2 else None
                 right_s = dotted if c_ < last_col else None
                 top_s   = dotted if r_ > 3 else None
                 bottom_s= dotted if r_ < tot_row else None
-                cell.border = Border(left=left_s, right=right_s, top=top_s, bottom=bottom_s)
+                cell.border = _hair_border(left_s, right_s, top_s, bottom_s)
 
         ws.freeze_panes = get_column_letter(col_start) + '6'
 
@@ -7443,7 +7507,7 @@ def export_xlsx_weekly():
     cumulative=0
     for i,r in enumerate(weeks):
         wk=r['wk']
-        wk_total=r.get('total',0); wk_qty=r.get('qty',0); wk_cnt=r.get('cnt',0)
+        wk_total=r.get('total',0) or 0; wk_qty=r.get('qty',0) or 0; wk_cnt=r.get('cnt',0) or 0
         cumulative+=wk_total
         mw, dr = month_week_label(r['ws'])
         wk_label = mw or f"{i+1}주차"
@@ -7605,7 +7669,10 @@ def export_xlsx_weekly():
     # 기초 데이터 — 이 리포트에 포함된 주차들이 걸치는 월의 원본 엑셀을 그대로 복원 (못 나오는 달은 원인과 함께 안내)
     covered_ym = sorted(set(f"{r['ws'][:7]}" for r in weeks if r.get('ws')) | set(f"{r['we'][:7]}" for r in weeks if r.get('we')))
     covered_ym = [m for m in covered_ym if m.startswith(str(year))]
-    _raw_sheets, _raw_info = _restore_raw_data_sheets(wb, conn, year, covered_ym or None)
+    try:
+        _raw_sheets, _raw_info = _restore_raw_data_sheets(wb, conn, year, covered_ym or None)
+    except Exception as _re:
+        app.logger.error("기초데이터 복원 실패: %r", _re)
 
     conn.close()
 
@@ -9519,8 +9586,8 @@ def _restore_raw_data_sheets(wb, conn, year, months_needed=None, seller_filter='
     반환: (추가된 시트 이름 리스트, 정보 dict)"""
     import time, base64
     t0 = time.time()
-    FULL_STYLE_BUDGET = 12.0   # 원본 서식까지 그대로 복사하는 데 쓰는 시간(초)
-    TOTAL_BUDGET = 22.0        # 이 시간이 넘으면 나머지 달은 복원을 포기하고 안내한다
+    FULL_STYLE_BUDGET = 5.0    # 원본 서식까지 그대로 복사하는 데 쓰는 시간(초)
+    TOTAL_BUDGET = 14.0        # 이 시간이 넘으면 나머지 달은 복원을 포기하고 안내한다
 
     data_months = sorted(set(r[0] for r in conn.execute(
         "SELECT DISTINCT substr(sale_date,1,7) FROM sales_data WHERE sale_date LIKE ? AND real_seller!=''",
@@ -9548,6 +9615,13 @@ def _restore_raw_data_sheets(wb, conn, year, months_needed=None, seller_filter='
     files = sorted(picked, key=lambda x: (x[3][0] if x[3] else '9999'))
 
     covered, simple_mode, skipped_time, failed = set(), set(), set(), set()
+    # 여러 달(연간 전체 등)을 한 번에 내려받을 때 원본이 너무 크면 서버가 메모리·시간 한도로 실패하므로 제외한다
+    skipped_big = set()
+    _total_src = sum(len(f[2] or '') for f in files) * 3 // 4
+    if len(target_months) > 2 and _total_src > 3 * 1024 * 1024:
+        for f in files:
+            skipped_big.update(m for m in f[3] if m in target_months)
+        files = []
     sheet_names = []
     for fid, fname, fb64, fm in files:
         need_here = [m for m in fm if m in target_months]
@@ -9559,7 +9633,7 @@ def _restore_raw_data_sheets(wb, conn, year, months_needed=None, seller_filter='
             if src_wb is None:
                 failed.update(need_here); continue
             label = f"{fm[0][5:7]}월" if len(fm) == 1 else f"{fm[0][5:7]}-{fm[-1][5:7]}월"
-            use_full = (time.time() - t0) <= FULL_STYLE_BUDGET
+            use_full = (time.time() - t0) <= FULL_STYLE_BUDGET and len(fb64 or '') * 3 // 4 <= 6 * 1024 * 1024
             for sn in src_wb.sheetnames:
                 src_ws = src_wb[sn]
                 tab = (f"기초_{label}" if len(src_wb.sheetnames) == 1 else f"기초_{label}_{sn}")[:31]
@@ -9575,12 +9649,14 @@ def _restore_raw_data_sheets(wb, conn, year, months_needed=None, seller_filter='
             covered.update(need_here)
             if not use_full:
                 simple_mode.update(need_here)
+            del src_wb, src_bytes
         except Exception:
             failed.update(need_here)
 
-    no_file = [m for m in target_months if m not in covered and m not in skipped_time and m not in failed]
+    no_file = [m for m in target_months if m not in covered and m not in skipped_time and m not in failed and m not in skipped_big]
     problem = {}
     for m in no_file: problem[m] = '원본 파일이 저장돼 있지 않음 → 판매현황 탭에서 이 달 iCOUNT 파일을 다시 업로드해주세요'
+    for m in sorted(skipped_big): problem[m] = '여러 달을 한 번에 받으면 원본 용량이 너무 커서 제외됨 → 월을 하나씩 선택해서 다운로드해주세요'
     for m in sorted(skipped_time): problem[m] = '원본이 너무 커서 시간 제한으로 복원하지 못함 → 월을 하나씩 선택해서 다운로드해주세요'
     for m in sorted(failed): problem[m] = '원본 파일을 열 수 없음 → 판매현황 탭에서 이 달 파일을 다시 업로드해주세요'
 
@@ -9605,7 +9681,7 @@ def _restore_raw_data_sheets(wb, conn, year, months_needed=None, seller_filter='
             ws_n.cell(row=r0, column=2, value="ℹ 처리 시간 때문에 아래 달은 서식 없이 값 위주로 간이 복원했어요: " +
                       ', '.join(f"{int(m[5:7])}월" for m in sorted(simple_mode))).font = _Fn(name='맑은 고딕', size=9)
             r0 += 2
-        prob_months = sorted(problem)
+        prob_months = sorted(m for m in problem if m not in skipped_big)
         if prob_months:
             ws_n.cell(row=r0, column=2, value="▼ 원본이 없는 달의 데이터를 DB에서 요약해서 보여드려요").font = _Fn(name='맑은 고딕', bold=True, size=9)
             r0 += 1
