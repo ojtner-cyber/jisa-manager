@@ -15,8 +15,40 @@ try:
 except ImportError:
     HAS_OPENPYXL = False
 
+# 엑셀 셀에 쓸 수 없는 제어문자(이카운트 원본에 섞여 들어올 수 있음)는 자동으로 제거 — 내보내기 500 오류 방지
+try:
+    from openpyxl.cell import cell as _oxl_cell
+    _oxl_bind = _oxl_cell.Cell._bind_value
+    def _oxl_safe_bind(self, value):
+        if isinstance(value, str):
+            value = _oxl_cell.ILLEGAL_CHARACTERS_RE.sub('', value)
+        return _oxl_bind(self, value)
+    _oxl_cell.Cell._bind_value = _oxl_safe_bind
+except Exception:
+    pass
+
 app = Flask(__name__)
 app.secret_key = os.environ.get("SECRET_KEY", "enfix-manager-secret-2025")
+
+
+@app.errorhandler(Exception)
+def _export_error_handler(e):
+    """엑셀 내보내기 중 오류가 나면 원인을 화면에 보여준다(원인 파악용). 그 외 경로는 기존 동작 유지."""
+    from werkzeug.exceptions import HTTPException
+    if isinstance(e, HTTPException) or not request.path.startswith('/api/export/'):
+        if isinstance(e, HTTPException):
+            return e
+        raise e
+    import traceback
+    tb = traceback.extract_tb(e.__traceback__)
+    where = ''
+    for fr in reversed(tb):
+        if fr.filename.endswith('app.py'):
+            where = f"app.py {fr.lineno}행: {(fr.line or '').strip()[:120]}"
+            break
+    app.logger.error("export error %s", traceback.format_exc())
+    return (f"엑셀 생성 중 오류가 발생했습니다.\n{type(e).__name__}: {str(e)[:200]}\n{where}\n(이 화면을 캡처해서 알려주세요)",
+            500, {'Content-Type': 'text/plain; charset=utf-8'})
 app.config['MAX_CONTENT_LENGTH'] = 50 * 1024 * 1024  # 50MB 허용
 
 # Render Disk 마운트 경로 우선 사용 → 없으면 스크립트 폴더
@@ -1964,8 +1996,8 @@ BRAND_ORDER = ['줄즈', '레카로', 'ABC디자인', '원더폴드', '카오스
 def remap_group(group, item_name=''):
     """품목그룹을 브랜드명으로 정규화 — 브랜드 태그 우선 적용"""
     import re
-    g    = (group or '').strip()
-    item = (item_name or '')
+    g    = str(group or '').strip()
+    item = str(item_name or '')
 
     # 제품명에서 [브랜드] 태그 추출
     brand_match = re.match(r'\[([^\]]+)\]', item)
@@ -2009,6 +2041,7 @@ def normalize_item_name(name):
     [원더폴드]W시리즈 엘리트프로_2인승_제트블랙 → [원더폴드]W시리즈 엘리트프로
     """
     if not name: return ''
+    name = str(name)
     import re
     # 언더바 이후 모든 내용 제거 (색상, 옵션, 한정판 등)
     cleaned = re.sub(r'_.*$', '', name).strip()
